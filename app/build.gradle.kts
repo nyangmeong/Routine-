@@ -17,6 +17,8 @@ android {
         targetSdk = 37
         versionCode = 1
         versionName = "0.1.0"
+        // LiteRT-LM 네이티브 라이브러리가 ABI마다 수십 MB라, 실기기(arm64)와 에뮬레이터(x86_64)만 넣는다
+        ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
     }
 
     buildTypes {
@@ -45,8 +47,7 @@ dependencies {
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.kotlinx.coroutines.android)
-    // 로컬 결정 모델 시험 (AI 복구 후보): ML Kit = 기기의 Gemini Nano(AICore), MediaPipe = 직접 받은 .litertlm
-    implementation(libs.mlkit.genai.decision)
-    implementation(libs.mediapipe.tasks.decision)
+    // AI 복구의 로컬 모델: Gemma 4 E2B (.litertlm, 텍스트+이미지 입력). ML Kit GenAI Decision은 다른 앱이 앞에 있으면 막혀서 안 씀
+    implementation(libs.litertlm.android)
     debugImplementation(libs.androidx.compose.ui.tooling)
 }

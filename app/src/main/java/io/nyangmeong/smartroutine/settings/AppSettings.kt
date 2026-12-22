@@ -17,16 +17,22 @@ object AppSettings {
     private const val K_FAIL = "notify_fail"
     private const val K_STOPPED = "notify_stopped"
     private const val K_OVERLAY = "show_overlay"
+    private const val K_MAX_RUN = "max_run_sec"
 
     const val DEFAULT_SUCCESS = "{name} 완료"
     const val DEFAULT_FAIL = "{name} 실패"
     const val DEFAULT_STOPPED = "{name} 중단"
+
+    /** 레시피 전체 제한 시간 기본값. 업데이트 설치 대기(기본 180초)가 들어가도 넘지 않게 */
+    const val DEFAULT_MAX_RUN_SEC = 300
 
     data class Values(
         val successText: String,
         val failText: String,
         val stoppedText: String,
         val showOverlay: Boolean,
+        /** 레시피가 이 시간(초, 일시정지 제외)을 넘기면 갇힌 것으로 보고 실패 처리 */
+        val maxRunSec: Int = DEFAULT_MAX_RUN_SEC,
     )
 
     fun load(context: Context): Values {
@@ -36,6 +42,7 @@ object AppSettings {
             failText = p.getString(K_FAIL, null)?.takeIf { it.isNotBlank() } ?: DEFAULT_FAIL,
             stoppedText = p.getString(K_STOPPED, null)?.takeIf { it.isNotBlank() } ?: DEFAULT_STOPPED,
             showOverlay = p.getBoolean(K_OVERLAY, true),
+            maxRunSec = p.getInt(K_MAX_RUN, DEFAULT_MAX_RUN_SEC),
         )
     }
 
@@ -45,6 +52,7 @@ object AppSettings {
             .putString(K_FAIL, v.failText.trim())
             .putString(K_STOPPED, v.stoppedText.trim())
             .putBoolean(K_OVERLAY, v.showOverlay)
+            .putInt(K_MAX_RUN, v.maxRunSec.coerceAtLeast(10))
             .apply()
     }
 

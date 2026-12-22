@@ -115,10 +115,10 @@ class RunRecipeActivity : Activity() {
             }
 
             "aitest" -> {
-                val backend = uri.getQueryParameter("backend") ?: "mlkit"
+                val backend = uri.getQueryParameter("backend") ?: "gemma"
                 val delay = uri.getQueryParameter("delay")?.toIntOrNull()?.coerceIn(0, 60) ?: 5
-                val goal = uri.getQueryParameter("goal") ?: "갤럭시 스토어에서 출석체크하기"
-                io.nyangmeong.smartroutine.ai.DecisionProbe.start(service, backend, delay, goal)
+                val goal = uri.getQueryParameter("goal") ?: "출석체크"
+                io.nyangmeong.smartroutine.ai.DecisionProbe.start(service, backend, delay, goal, uri.getQueryParameter("mode") ?: "text")
                 Toast.makeText(this, "${delay}초 뒤 AI 시험 ($backend)", Toast.LENGTH_SHORT).show()
             }
 

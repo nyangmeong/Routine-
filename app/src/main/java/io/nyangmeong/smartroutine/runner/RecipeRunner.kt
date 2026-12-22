@@ -1,7 +1,12 @@
 package io.nyangmeong.smartroutine.runner
 
+import io.nyangmeong.smartroutine.ai.GemmaLocal
 import android.graphics.Bitmap
 import io.nyangmeong.smartroutine.SrLog
+import io.nyangmeong.smartroutine.ai.AiRecovery
+import io.nyangmeong.smartroutine.ai.AiSettings
+import io.nyangmeong.smartroutine.ai.Improvement
+import io.nyangmeong.smartroutine.ai.RecipeImprover
 import io.nyangmeong.smartroutine.recipe.Recipe
 import io.nyangmeong.smartroutine.recipe.Selector
 import io.nyangmeong.smartroutine.recipe.Step
@@ -22,11 +27,28 @@ import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * 요소를 못 찾았을 때 호출되는 복구 담당. 3단계에서 로컬/클라우드 AI 구현을 붙인다.
- * true를 돌려주면 "이 단계는 처리됐다"로 보고 다음 단계로 넘어간다.
+ * "누르기" 단계에서 요소를 못 찾았을 때 복구에 필요한 것들.
+ * - [path]: 단계 위치 (레시피 개선 저장용), [nextStep]: 다음 단계 (AI가 상황을 이해하도록)
+ * - [checkpoint]: 일시정지/사용자 전환 확인. 복구가 오래 걸려도 중단 버튼이 듣게 반복할 때마다 부른다
+ * - [learn]: 알게 된 것을 쌓아 두면 실행이 성공했을 때 레시피에 저장된다
  */
+class RecoveryContext(
+    val service: RoutineAccessibilityService,
+    val recipe: Recipe,
+    val step: Step.Tap,
+    val path: List<Int>,
+    val nextStep: Step?,
+    val note: (String) -> Unit,
+    val checkpoint: suspend () -> Unit,
+    val screenshot: suspend () -> Bitmap?,
+    val learn: (Improvement) -> Unit,
+)
+
+/** handled=true면 단계를 처리한 것(요소를 누름)으로 보고 다음 단계로 넘어간다. [message]는 로그·실패 이유에 쓴다 */
+data class RecoveryOutcome(val handled: Boolean, val message: String)
+
 fun interface StepRecovery {
-    suspend fun recover(service: RoutineAccessibilityService, recipe: Recipe, step: Step, screen: ScreenSnapshot): Boolean
+    suspend fun recover(ctx: RecoveryContext): RecoveryOutcome
 }
 
 /**
@@ -37,21 +59,25 @@ fun interface StepRecovery {
  * - 폰을 쓰는 중에 돌 수 있으므로 언제든 멈추거나 쉴 수 있다: 화면 팝업(‖ 일시정지 · ✕ 중지), 알림의 [중단],
  *   smartroutine://stop · pause · resume,
  *   그리고 사용자가 다른 앱으로 넘어가면 자동 중단 ([LEAVE_GRACE_MS] 이상 다른 앱이 앞에 있으면)
+ * - 갇힘 방지: 전체 제한 시간(레시피 maxRunSec, 없으면 앱 설정, 일시정지 제외), 일시정지 최대 [MAX_PAUSE_MS],
+ *   AI 복구는 한 실행에 [MAX_RECOVERIES]번까지 (AI 복구 안에도 시간 제한과 맴돎 감지가 있음)
  */
 object RecipeRunner {
     private const val TAG = "Runner"
     private const val POLL_MS = 300L
     private const val MAX_SCROLLS = 12
     private const val LEAVE_GRACE_MS = 2_000L
+    private const val MAX_PAUSE_MS = 10 * 60_000L
+    private const val MAX_RECOVERIES = 3
 
     /** 이 패키지가 앞에 와도 "사용자가 다른 앱으로 갔다"로 보지 않는다 (알림창 내리기, 우리 앱 토스트/알림) */
     private val IGNORED_FOREGROUND = setOf("com.android.systemui", "io.nyangmeong.smartroutine")
 
     private val running = AtomicBoolean(false)
 
-    /** 3단계에서 AI 복구를 여기에 연결한다. null이면 못 찾은 단계는 그대로 실패. */
+    /** 요소를 못 찾았을 때의 복구. null이면 못 찾은 단계는 그대로 실패. */
     @Volatile
-    var recovery: StepRecovery? = null
+    var recovery: StepRecovery? = AiRecovery
 
     val isRunning get() = running.get()
 
@@ -60,6 +86,10 @@ object RecipeRunner {
 
     @Volatile
     private var stopReason: String? = null
+
+    /** 갇힘 방지로 멈춘 경우 그 이유. 중단이 아니라 실패로 처리한다 */
+    @Volatile
+    private var failReason: String? = null
 
     @Volatile
     private var currentService: RoutineAccessibilityService? = null
@@ -111,6 +141,7 @@ object RecipeRunner {
         }
         SrLog.i(TAG, "start: '${recipe.id}' (${recipe.steps.size}단계), source=$source")
         stopReason = null
+        failReason = null
         paused = false
         currentService = service
         job = service.scope.launch {
@@ -122,7 +153,13 @@ object RecipeRunner {
                         onStop = { stop("화면 팝업 ✕") },
                     )
                 }
-                Execution(service, recipe, source).run()
+                val limitSec = recipe.maxRunSec ?: AppSettings.load(service).maxRunSec
+                val watchdog = launch { watchdog(recipe.id, limitSec) }
+                try {
+                    Execution(service, recipe, source).run()
+                } finally {
+                    watchdog.cancel()
+                }
             } finally {
                 paused = false
                 currentService = null
@@ -130,9 +167,40 @@ object RecipeRunner {
                 Notifier.clearRunning(service.applicationContext)
                 job = null
                 running.set(false)
+                // Gemma는 메모리를 약 3GB 쓰므로 실행이 끝나면 내려놓는다
+                if (GemmaLocal.isLoaded) withContext(NonCancellable) { GemmaLocal.close() }
             }
         }
         return true
+    }
+
+    /**
+     * 갇힘 방지 감시. 1초마다 실행 시간(일시정지 제외)과 일시정지 시간을 센다.
+     * 단계 안에서 확인하는 방식과 달리 AI 생성이 멈추거나 대기가 끝나지 않아도 멈출 수 있다.
+     */
+    private suspend fun watchdog(id: String, limitSec: Int) {
+        var active = 0L
+        var pausedFor = 0L
+        while (true) {
+            delay(1_000)
+            if (paused) {
+                pausedFor += 1_000
+                if (pausedFor > MAX_PAUSE_MS) {
+                    SrLog.w(TAG, "[$id] 일시정지 ${MAX_PAUSE_MS / 60_000}분 초과")
+                    stop("일시정지가 ${MAX_PAUSE_MS / 60_000}분 넘게 계속됨")
+                    return
+                }
+                continue
+            }
+            pausedFor = 0
+            active += 1_000
+            if (active > limitSec * 1_000L) {
+                SrLog.w(TAG, "[$id] 제한 시간 ${limitSec}초 초과")
+                failReason = "제한 시간 ${limitSec}초를 넘김. 화면에 갇혔거나 대기가 끝나지 않음 (레시피 설정에서 늘릴 수 있음)"
+                stop("제한 시간 초과")
+                return
+            }
+        }
     }
 
     private enum class Outcome(val label: String) { SUCCESS("성공"), FAILED("실패"), STOPPED("중단") }
@@ -159,6 +227,16 @@ object RecipeRunner {
         /** 실행 중에 화면에서 본 글자 → 마지막으로 본 시각. 금방 사라진 팝업을 확인할 때 쓴다 */
         val seenTexts = HashMap<String, Long>()
 
+        /** AI 복구로 알게 된 것. 실행이 성공하면 레시피에 저장한다 */
+        val improvements = mutableListOf<Improvement>()
+
+        /**
+         * 아직 맞는지 모르는 AI 결과. 뒤의 누르기·확인 단계가 AI 없이 요소를 찾으면 [improvements]로 옮긴다.
+         * 마지막 단계를 AI가 고친 경우처럼 검증할 단계가 없으면 저장하지 않는다 (엉뚱한 버튼을 배우지 않게)
+         */
+        val pending = mutableListOf<Improvement>()
+        var recoveries = 0
+
         /** 일시정지로 쉰 시간 합계 (경과 시간에서 뺀다) */
         var pausedTotal = 0L
         val timeFmt = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
@@ -180,13 +258,18 @@ object RecipeRunner {
                             "접근성 설정에서 SmartRoutine을 껐다 켜 보세요."
                     )
                 }
-                executeAll(recipe.steps, prefix = "")
+                executeAll(recipe.steps, prefix = "", path = emptyList())
                 success = true
-                message = "완료 (${recipe.steps.size}단계, ${elapsedSec()}초)"
+                message = "완료 (${recipe.steps.size}단계, ${elapsedSec()}초" + (if (recoveries > 0) ", AI 복구 ${recoveries}회" else "") + ")"
+                saveImprovements()
             } catch (e: CancellationException) {
-                message = "중단됨: " + (stopReason ?: "접근성 서비스가 꺼졌을 수 있음")
+                val fail = failReason
+                message = if (fail != null) fail else "중단됨: " + (stopReason ?: "접근성 서비스가 꺼졌을 수 있음")
                 note(message)
-                withContext(NonCancellable) { finish(Outcome.STOPPED, message) }
+                withContext(NonCancellable) {
+                    if (fail != null) note("── 실패 시점 화면 ──\n" + ScreenReader.snapshot(service).toDumpText())
+                    finish(if (fail != null) Outcome.FAILED else Outcome.STOPPED, message)
+                }
                 throw e
             } catch (e: Interrupted) {
                 message = "중단됨: ${e.message}"
@@ -200,6 +283,7 @@ object RecipeRunner {
                 message = "예기치 못한 오류: ${e.javaClass.simpleName}: ${e.message}"
             }
             if (!success) {
+                if (improvements.size + pending.size > 0) note("실행이 실패해서 AI가 찾은 것 ${improvements.size + pending.size}개는 레시피에 저장하지 않음")
                 note("실패: $message")
                 note("── 실패 시점 화면 ──\n" + ScreenReader.snapshot(service).toDumpText())
             }
@@ -229,15 +313,45 @@ object RecipeRunner {
             SrLog.i(TAG, "[${recipe.id}] 종료: success=$success, $message, files=[$files]")
         }
 
-        private suspend fun executeAll(steps: List<Step>, prefix: String) {
+        /** AI가 고친 단계 뒤의 단계가 정상으로 진행됐으니 AI 결과가 맞았다고 본다 */
+        private fun confirmPending() {
+            if (pending.isEmpty()) return
+            note("AI 복구 뒤 단계가 정상 진행 → 찾은 것 ${pending.size}개 확정")
+            improvements += pending
+            pending.clear()
+        }
+
+        /** 성공한 실행에서 AI가 찾은 것을 레시피 파일에 반영하고 알린다 */
+        private fun saveImprovements() {
+            if (pending.isNotEmpty()) note("AI가 찾은 것 ${pending.size}개는 뒤에 확인할 단계가 없어 레시피에 저장하지 않음")
+            if (improvements.isEmpty()) return
+            val ctx = service.applicationContext
+            if (!AiSettings.load(ctx).autoImprove) {
+                note("레시피 자동 개선 꺼짐: AI가 찾은 것 ${improvements.size}개를 저장하지 않음")
+                return
+            }
+            RecipeImprover.apply(ctx, recipe.id, improvements).fold(
+                onSuccess = {
+                    note("레시피 개선 저장:\n$it")
+                    Notifier.info(ctx, "레시피를 고쳤습니다: ${recipe.name}", it)
+                },
+                onFailure = {
+                    SrLog.e(TAG, "[${recipe.id}] 레시피 개선 저장 실패", it)
+                    note("레시피 개선 저장 실패: ${it.message}")
+                    Notifier.info(ctx, "레시피 개선 저장 실패: ${recipe.name}", it.message ?: it.javaClass.simpleName)
+                },
+            )
+        }
+
+        private suspend fun executeAll(steps: List<Step>, prefix: String, path: List<Int>) {
             steps.forEachIndexed { i, step ->
                 waitIfPaused()
                 note("── $prefix${i + 1}/${steps.size} ${step.label}")
-                execute(step, "$prefix${i + 1}.")
+                execute(step, "$prefix${i + 1}.", path + i, steps.getOrNull(i + 1))
             }
         }
 
-        private suspend fun execute(step: Step, prefix: String) {
+        private suspend fun execute(step: Step, prefix: String, path: List<Int>, next: Step?) {
             when (step) {
                 is Step.IfSeen -> {
                     val found = findWithRetry(step.target, step.timeoutMs, step.scroll)
@@ -246,7 +360,7 @@ object RecipeRunner {
                         return
                     }
                     note("조건 맞음: ${found.toLine()}")
-                    executeAll(step.steps, prefix)
+                    executeAll(step.steps, prefix, path)
                 }
 
                 is Step.WaitAppUpdated -> {
@@ -292,26 +406,35 @@ object RecipeRunner {
                             note("선택 단계: 요소가 없어 건너뜀")
                             return
                         }
-                        if (tryRecovery(step)) return
-                        throw StepFailed("${step.label}: ${step.timeoutMs}ms 안에 요소를 찾지 못함")
+                        val r = tryRecovery(step, path, next)
+                        if (r?.handled == true) {
+                            recoveries++
+                            delay(step.settleMs)
+                            return
+                        }
+                        throw StepFailed("${step.label}: ${step.timeoutMs}ms 안에 요소를 찾지 못함" + (r?.let { " — ${it.message}" } ?: ""))
                     }
                     note("찾음: ${found.toLine()}")
                     if (!service.tap(found)) throw StepFailed("${step.label}: 누르기 실패")
+                    confirmPending()
                     delay(step.settleMs)
                 }
 
                 is Step.Verify -> {
                     if (step.recentMs > 0) recentMatch(step.target, step.recentMs)?.let {
                         note("확인됨 (최근 ${step.recentMs}ms 안에 봄): $it")
+                        confirmPending()
                         return
                     }
                     val found = findWithRetry(step.target, step.timeoutMs, scroll = false)
                     if (found != null) {
                         note("확인됨: ${found.toLine()}")
+                        confirmPending()
                         return
                     }
                     if (step.recentMs > 0) recentMatch(step.target, step.recentMs)?.let {
                         note("확인됨 (최근 ${step.recentMs}ms 안에 봄): $it")
+                        confirmPending()
                         return
                     }
                     throw StepFailed("${step.label}: ${step.timeoutMs}ms 안에 확인 요소가 나타나지 않음")
@@ -441,17 +564,35 @@ object RecipeRunner {
             }
         }
 
-        private suspend fun tryRecovery(step: Step): Boolean {
-            val r = recovery ?: return false
-            note("복구 시도 (AI)")
+        private suspend fun tryRecovery(step: Step.Tap, path: List<Int>, next: Step?): RecoveryOutcome? {
+            val r = recovery ?: return null
+            if (recoveries >= MAX_RECOVERIES) {
+                return RecoveryOutcome(false, "이번 실행에서 AI 복구를 이미 ${MAX_RECOVERIES}번 함. 레시피가 화면과 많이 달라 멈춤 (녹화로 다시 만들기 권장)")
+            }
+            val ctx = RecoveryContext(
+                service = service,
+                recipe = recipe,
+                step = step,
+                path = path,
+                nextStep = next,
+                note = ::note,
+                checkpoint = {
+                    waitIfPaused()
+                    checkUserLeft(ScreenReader.snapshot(service).foregroundPackage)
+                },
+                screenshot = ::captureScreenshot,
+                learn = { pending += it },
+            )
             return try {
-                r.recover(service, recipe, step, ScreenReader.snapshot(service)).also { note("복구 결과: $it") }
+                r.recover(ctx).also { note("복구 ${if (it.handled) "성공" else "실패"}: ${it.message}") }
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: StepFailed) {
+                throw e // 사용자 전환으로 멈춤 등
             } catch (e: Exception) {
                 SrLog.e(TAG, "복구 중 오류", e)
-                note("복구 중 오류: ${e.message}")
-                false
+                note("복구 중 오류: ${e.javaClass.simpleName}: ${e.message}")
+                RecoveryOutcome(false, "AI 복구 오류: ${e.message}")
             }
         }
 

@@ -68,6 +68,10 @@
               smartroutine://record/start · save · cancel
         -->
         <activity
+            android:name=".ui.RecipeActivity"
+            android:exported="false" />
+
+        <activity
             android:name=".entry.RunRecipeActivity"
             android:excludeFromRecents="true"
             android:exported="true"

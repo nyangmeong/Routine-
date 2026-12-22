@@ -1,50 +1,26 @@
 package io.nyangmeong.smartroutine.ai
 
-import com.google.mlkit.genai.common.DownloadStatus
-import com.google.mlkit.genai.common.FeatureStatus
-import com.google.mlkit.genai.decision.DecisionMaking
-import com.google.mlkit.genai.decision.Content
-import com.google.mlkit.genai.decision.DecisionRequest
-import com.google.mlkit.genai.decision.TextPart
-import com.google.mlkit.genai.decision.ChoiceQuestion as MlChoice
-import com.google.mediapipe.tasks.decision.ChoiceQuestion
-import com.google.mediapipe.tasks.decision.DecisionMaker
-import com.google.mediapipe.tasks.decision.DecisionMakerOptions
 import io.nyangmeong.smartroutine.SrLog
 import io.nyangmeong.smartroutine.runner.Notifier
 import io.nyangmeong.smartroutine.runner.RunStorage
 import io.nyangmeong.smartroutine.screen.ScreenReader
-import io.nyangmeong.smartroutine.screen.UiElement
 import io.nyangmeong.smartroutine.service.RoutineAccessibilityService
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import java.io.File
 
 /**
- * 로컬 결정 모델 시험 (S25에서 쓸 수 있는지, 얼마나 빠르고 정확한지).
+ * 결정 모델 시험 도구 (QA용). 누르지 않고 고른 결과만 기록한다.
  *
- * smartroutine://aitest?backend=mlkit|mediapipe&delay=초&goal=목표
- * - delay 동안 다른 앱(예: 갤럭시 스토어 혜택 화면)을 앞에 띄워 둔다 → 접근성 서비스에서 부를 때 막히는지 확인
- * - 화면 요소 중 글자/설명이 있는 것을 선택지로 만들어 "목표를 위해 무엇을 누를까?"를 묻는다
- * - 결과(고른 요소, 상위 확률, 걸린 시간, 오류)를 로그·알림·runs/aitest_*.txt로 남긴다. 누르지는 않는다.
- *
- * 시험이 끝나면 결과에 따라 AI 복구 백엔드로 정리하고 이 파일은 지운다.
+ * smartroutine://aitest?backend=local|cloud&delay=초&goal=찾을 글자
+ * smartroutine://aitest?backend=gemma&mode=text|vision|obstacle&goal=찾을 글자
+ *   text: 접근성 요소 목록으로 상황+요소 판단, vision: 스크린샷 칸 번호 고르기(정답은 접근성 위치로 채점),
+ *   obstacle: 동의 팝업이 가로막은 가상의 요소 목록으로 판단
+ * 화면의 글자 있는 요소 중 [goal]에 맞는 것을 고르게 하고, 확률·걸린 시간을 로그·알림·runs 폴더의 aitest 파일로 남긴다.
  */
 object DecisionProbe {
     private const val TAG = "AiTest"
-    const val MEDIAPIPE_MODEL = "embeddinggemma-2-text-270m.litertlm"
 
-    /** ML Kit은 선택지 26개까지. 하나는 "none"에 쓴다 */
-    private const val MLKIT_MAX = 25
-    private const val MEDIAPIPE_MAX = 60
-
-    private var mediaPipe: DecisionMaker? = null
-
-    fun modelDir(service: RoutineAccessibilityService): File? = service.getExternalFilesDir("models")
-
-    fun start(service: RoutineAccessibilityService, backend: String, delaySec: Int, goal: String) {
+    fun start(service: RoutineAccessibilityService, backend: String, delaySec: Int, goal: String, mode: String = "text") {
         service.scope.launch {
             val log = StringBuilder()
             fun note(s: String) {
@@ -54,129 +30,144 @@ object DecisionProbe {
             note("시험 시작: backend=$backend, delay=${delaySec}s, goal='$goal'")
             delay(delaySec * 1000L)
             val snap = ScreenReader.snapshot(service)
-            note("화면: ${snap.foregroundPackage}, 요소 ${snap.elements.size}개")
-            val candidates = candidates(snap.elements)
-            note("선택지 후보 ${candidates.size}개")
-            val summary = try {
-                when (backend) {
-                    "mlkit" -> mlkit(service, goal, candidates.take(MLKIT_MAX), ::note)
-                    "mediapipe" -> mediapipe(service, goal, candidates.take(MEDIAPIPE_MAX), ::note)
-                    else -> "알 수 없는 backend '$backend' (mlkit 또는 mediapipe)"
+            val seen = HashSet<String>()
+            val cands = snap.elements.filter { e ->
+                val l = e.text.ifBlank { e.desc }.trim()
+                l.isNotEmpty() && !e.bounds.isEmpty && seen.add(l)
+            }.take(60)
+            val choices = cands.map { Choice("e${it.index}", it.className.substringAfterLast('.') + " '" + it.text.ifBlank { it.desc }.trim().take(60) + "'") }
+            val names = choices.associate { it.key to it.description }
+            note("화면: ${snap.foregroundPackage}, 선택지 ${choices.size}개")
+            if (backend == "gemma") {
+                val summary = try {
+                    gemma(service, mode, goal, snap, cands, ::note)
+                } catch (e: Throwable) {
+                    SrLog.e(TAG, "Gemma 시험 오류", e)
+                    "오류: ${e.javaClass.simpleName}: ${e.message}"
                 }
+                note("결과: $summary")
+                RunStorage.saveText(service.applicationContext, "runs", "${RunStorage.timestamp()}_aitest_gemma_$mode.txt", log.toString())
+                Notifier.info(service.applicationContext, "AI 시험 (gemma $mode)", summary)
+                return@launch
+            }
+            val summary = try {
+                val t = System.currentTimeMillis()
+                val a = when (backend) {
+                    "cloud" -> CloudDecider.decide(
+                        AiSettings.load(service), "화면 요소 목록:\n" + choices.joinToString("\n") { "${it.key}: ${it.description}" }, null,
+                        listOf(CloudDecider.Question("tap", "'$goal'에 해당하는 요소는?", choices + Choice("none", "없음"))),
+                    ).getValue("tap")
+                    else -> throw AiException("backend는 gemma 또는 cloud")
+                }
+                note("${System.currentTimeMillis() - t}ms, 상위: ${a.top(3, names)}")
+                "${names[a.selected] ?: a.selected} (확률 ${"%.2f".format(a.probability)})"
             } catch (e: Exception) {
                 SrLog.e(TAG, "시험 오류", e)
-                "오류: ${e.javaClass.simpleName}: ${e.message}" + (e.cause?.let { " / 원인: ${it.javaClass.simpleName}: ${it.message}" } ?: "")
+                "오류: ${e.message}"
             }
             note("결과: $summary")
-            val f = RunStorage.saveText(service.applicationContext, "runs", "${RunStorage.timestamp()}_aitest_$backend.txt", log.toString())
-            note("저장: ${f?.absolutePath}")
+            RunStorage.saveText(service.applicationContext, "runs", "${RunStorage.timestamp()}_aitest_$backend.txt", log.toString())
             Notifier.info(service.applicationContext, "AI 시험 ($backend)", summary)
         }
     }
 
-    /** 글자나 설명이 있는 요소. 같은 라벨은 하나만 (WebView는 같은 글자가 여러 겹으로 나온다) */
-    private fun candidates(elements: List<UiElement>): List<UiElement> {
-        val seen = HashSet<String>()
-        return elements.filter { e ->
-            val label = label(e)
-            label.isNotEmpty() && !e.bounds.isEmpty && seen.add(label)
-        }
-    }
+    private const val ACTION_PATTERN = "(target|obstacle) e[0-9]+|scroll|back|wait|give_up"
+    private val ANSWER = Regex("(target|obstacle)\\s+(e\\d+)|\\b(scroll|back|wait|give_up)\\b")
 
-    private fun label(e: UiElement): String = (e.text.ifBlank { e.desc }).trim().replace('\n', ' ').take(60)
-
-    private fun describe(e: UiElement): String = buildString {
-        append(e.className.substringAfterLast('.'))
-        append(" '").append(label(e)).append('\'')
-        if (e.clickable) append(" (누를 수 있음)")
-    }
-
-    private suspend fun mlkit(service: RoutineAccessibilityService, goal: String, cands: List<UiElement>, note: (String) -> Unit): String {
-        val dm = DecisionMaking.getClient()
-        try {
-            var t = System.currentTimeMillis()
-            val status = dm.checkStatus()
-            note("ML Kit checkStatus=$status (${statusName(status)}), ${System.currentTimeMillis() - t}ms")
-            when (status) {
-                FeatureStatus.AVAILABLE -> Unit
-                FeatureStatus.DOWNLOADABLE, FeatureStatus.DOWNLOADING -> {
-                    note("모델 다운로드 시작")
-                    dm.download().collect { s ->
-                        when (s) {
-                            is DownloadStatus.DownloadStarted -> note("다운로드 시작: ${s.bytesToDownload} bytes")
-                            is DownloadStatus.DownloadCompleted -> note("다운로드 완료")
-                            is DownloadStatus.DownloadFailed -> note("다운로드 실패: ${s.e.message}")
-                            else -> Unit
-                        }
-                    }
-                    val after = dm.checkStatus()
-                    if (after != FeatureStatus.AVAILABLE) return "다운로드 후에도 사용 불가 (${statusName(after)})"
+    private suspend fun gemma(
+        service: RoutineAccessibilityService, mode: String, goal: String,
+        snap: io.nyangmeong.smartroutine.screen.ScreenSnapshot,
+        cands: List<io.nyangmeong.smartroutine.screen.UiElement>, note: (String) -> Unit,
+    ): String {
+        val ctx = service.applicationContext
+        if (!GemmaLocal.isReady(ctx)) return "Gemma 모델 파일 없음 (files/models/${GemmaLocal.MODEL_FILE})"
+        when (mode) {
+            "text", "obstacle" -> {
+                val list = if (mode == "obstacle") OBSTACLE_SCREEN else cands.joinToString("\n") { e ->
+                    val y = e.bounds.centerY()
+                    "e${e.index}: ${e.className.substringAfterLast('.')} '${e.text.ifBlank { e.desc }.trim().take(60)}'" +
+                        (if (e.clickable) " (누를 수 있음)" else "") + (if (y < 500) ", 위쪽" else if (y > 1900) ", 아래쪽" else ", 가운데")
                 }
-                else -> return "이 기기에서 사용 불가 (${statusName(status)})"
+                val prompt = """
+                    너는 휴대폰 자동화 도우미다. 레시피의 지금 단계는 '$goal' 을(를) 누르는 것인데, 그 글자를 화면에서 찾지 못했다.
+                    현재 화면 요소:
+                    $list
+
+                    지금 할 행동을 아래 형식 중 하나로, 한 줄로만 답하라.
+                    target e번호   ← 찾던 것과 같은 역할의 요소가 화면에 있음
+                    obstacle e번호 ← 팝업·동의·안내가 가로막고 있음. 닫거나 확인·동의할 요소
+                    scroll | back | wait | give_up
+                """.trimIndent()
+                note("프롬프트 ${prompt.length}자")
+                // 두 단계: (1) 누를 요소 번호만 (2) 그 요소가 찾던 것인지, 가로막는 화면을 치우는 것인지
+                var last = ""
+                repeat(2) { i ->
+                    val t = System.currentTimeMillis()
+                    val p1 = """
+                        너는 휴대폰 자동화 도우미다. 레시피의 지금 단계는 '$goal' 을(를) 누르는 것인데, 그 글자를 화면에서 찾지 못했다.
+                        현재 화면 요소:
+                        $list
+
+                        지금 눌러야 할 요소 번호 하나만 답하라. 찾던 것과 같은 역할의 요소가 있으면 그것을,
+                        팝업·동의·안내가 가로막고 있으면 그것을 닫거나 확인·동의할 요소를 고른다. 알맞은 것이 없으면 none.
+                    """.trimIndent()
+                    val el = GemmaLocal.generate(ctx, p1, null, 6, note, "e[0-9]+|none")
+                    val t1 = System.currentTimeMillis() - t
+                    val kind = if (el == "none") "-" else GemmaLocal.generate(
+                        ctx,
+                        "$p1\n\n답: $el\n\n이 요소는 찾던 '$goal' 자체(또는 같은 역할)인가, 아니면 가로막는 화면을 치우는 요소인가? target 또는 obstacle 로만 답하라.",
+                        null, 4, note, "target|obstacle",
+                    )
+                    last = "$kind $el"
+                    note("[${i + 1}회, ${GemmaLocal.backendName}] 요소 ${t1}ms + 종류 ${System.currentTimeMillis() - t - t1}ms → $last")
+                }
+                return "답: $last (${GemmaLocal.backendName})"
             }
-            t = System.currentTimeMillis()
-            dm.warmup()
-            note("warmup ${System.currentTimeMillis() - t}ms")
-            val labels = cands.mapIndexed { i, e -> "e$i" to describe(e) }
-            val state = "목표: $goal\n화면에 보이는 요소:\n" + labels.joinToString("\n") { "${it.first}: ${it.second}" }
-            note("state ${state.length}자, 선택지 ${labels.size + 1}개")
-            val options = labels.map { (l, d) -> MlChoice.Option(l, d) } + MlChoice.Option("none", "알맞은 요소가 없음")
-            val request = DecisionRequest(Content(TextPart(state)), listOf(MlChoice("tap", "목표를 이루려면 지금 어느 요소를 눌러야 하나?", options)))
-            var last: com.google.mlkit.genai.decision.ChoiceResult? = null
-            repeat(3) { round ->
-                t = System.currentTimeMillis()
-                val c = dm.decide(request).choiceResult("tap") ?: return "응답에 tap 결과 없음"
-                note("[${round + 1}회] ${System.currentTimeMillis() - t}ms, 선택=${c.selectedLabel}, confidence=${"%.2f".format(c.confidence)}, 상위=${top(c.probabilities, labels)}")
-                last = c
+
+            "vision" -> {
+                val shot = service.screenshot() ?: return "스크린샷 실패"
+                val cols = 6
+                val rows = 10
+                val img = GemmaLocal.gridImage(shot, cols, rows)
+                RunStorage.saveBytes(ctx, "runs", "${RunStorage.timestamp()}_aitest_grid.jpg", img)
+                val truth = cands.firstOrNull { (it.text.ifBlank { it.desc }).trim() == goal }
+                    ?: cands.firstOrNull { (it.text.ifBlank { it.desc }).contains(goal) }
+                val truthCell = truth?.let {
+                    val c = (it.bounds.exactCenterX() / shot.width * cols).toInt().coerceIn(0, cols - 1)
+                    val r = (it.bounds.exactCenterY() / shot.height * rows).toInt().coerceIn(0, rows - 1)
+                    r * cols + c + 1
+                }
+                note("정답 칸(접근성 위치 기준): ${truthCell ?: "모름"} (${truth?.toLine()})")
+                val prompt = "휴대폰 화면 스크린샷이다. 빨간 선으로 가로 $cols 칸, 세로 $rows 칸으로 나누고 각 칸 왼쪽 위에 노란 번호를 붙였다. " +
+                    "'$goal' 을(를) 하려면 몇 번 칸을 눌러야 하나? 칸 번호 숫자만 답하라."
+                var answer = ""
+                repeat(2) { i ->
+                    val t = System.currentTimeMillis()
+                    val out = GemmaLocal.generate(ctx, prompt, img, 8, note, if (i == 0) null else "[0-9]{1,2}")
+                    answer = Regex("\\d+").find(out)?.value ?: out
+                    note("[${i + 1}회 생성, ${GemmaLocal.backendName}] ${System.currentTimeMillis() - t}ms: '$out' → $answer ${if (answer == truthCell?.toString()) "✅" else "❌"}")
+                }
+                return "칸 $answer (정답 ${truthCell ?: "?"}) ${if (answer == truthCell?.toString()) "✅" else "❌"} (${GemmaLocal.backendName})"
             }
-            val c = last!!
-            val pick = labels.firstOrNull { it.first == c.selectedLabel }?.second ?: c.selectedLabel
-            return "ML Kit 선택: $pick (confidence ${"%.2f".format(c.confidence)})"
-        } finally {
-            dm.close()
+
+            "close" -> {
+                GemmaLocal.close()
+                return "Gemma 엔진 닫음"
+            }
+
+            else -> return "mode는 text, vision, obstacle, close"
         }
     }
 
-    private suspend fun mediapipe(service: RoutineAccessibilityService, goal: String, cands: List<UiElement>, note: (String) -> Unit): String {
-        val model = modelDir(service)?.let { File(it, MEDIAPIPE_MODEL) }
-        if (model == null || !model.exists()) return "모델 파일 없음: ${model?.absolutePath} (adb push로 넣어 주세요)"
-        return withContext(Dispatchers.Default) {
-            var t = System.currentTimeMillis()
-            val dm = mediaPipe ?: DecisionMaker.createFromOptions(
-                service.applicationContext,
-                DecisionMakerOptions.Builder().setModelPath(model.absolutePath).setMaxNumTokens(512).build(),
-            ).also { mediaPipe = it }
-            note("MediaPipe 로드 ${System.currentTimeMillis() - t}ms (${model.length() / 1_000_000}MB)")
-            val labels = cands.mapIndexed { i, e -> "e$i" to describe(e) }
-            val q = ChoiceQuestion(labels.toMap() + ("none" to "알맞은 요소가 없음"))
-            t = System.currentTimeMillis()
-            dm.prewarm(q)
-            note("prewarm(선택지 ${labels.size}개) ${System.currentTimeMillis() - t}ms")
-            var last: com.google.mediapipe.tasks.decision.ChoiceResult? = null
-            repeat(3) { round ->
-                t = System.currentTimeMillis()
-                val c = dm.evaluate(goal, q)
-                note("[${round + 1}회] ${System.currentTimeMillis() - t}ms, 선택=${c.selectedKey}, confidence=${"%.2f".format(c.confidence)}, 상위=${top(c.probabilities, labels)}")
-                last = c
-            }
-            val c = last!!
-            val pick = labels.firstOrNull { it.first == c.selectedKey }?.second ?: c.selectedKey
-            "MediaPipe 선택: $pick (confidence ${"%.2f".format(c.confidence)})"
-        }
-    }
-
-    private fun top(p: Map<String, Float>, labels: List<Pair<String, String>>): String {
-        val names = labels.toMap()
-        return p.entries.sortedByDescending { it.value }.take(3)
-            .joinToString(", ") { "${names[it.key] ?: it.key}=${"%.2f".format(it.value)}" }
-    }
-
-    private fun statusName(s: Int) = when (s) {
-        FeatureStatus.AVAILABLE -> "AVAILABLE"
-        FeatureStatus.DOWNLOADABLE -> "DOWNLOADABLE"
-        FeatureStatus.DOWNLOADING -> "DOWNLOADING"
-        FeatureStatus.UNAVAILABLE -> "UNAVAILABLE"
-        else -> "?"
-    }
-
+    /** 월요일 출석 이벤트에서 나올 법한 동의 팝업이 출석 페이지를 가린 화면 (가상) */
+    private val OBSTACLE_SCREEN = """
+        e3: TextView '위클리 출석체크', 위쪽
+        e8: WebView '', 가운데
+        e20: TextView '이벤트 참여 동의', 가운데
+        e21: TextView '이벤트 참여를 위해 아래 내용에 동의해 주세요. 수집 항목: 삼성 계정 정보', 가운데
+        e22: CheckBox '개인정보 수집·이용 동의 (필수)' (누를 수 있음), 가운데
+        e23: Button '닫기' (누를 수 있음), 가운데
+        e24: Button '동의하고 참여하기' (누를 수 있음), 가운데
+        e30: ImageButton '상위 메뉴로 이동' (누를 수 있음), 위쪽
+    """.trimIndent()
 }

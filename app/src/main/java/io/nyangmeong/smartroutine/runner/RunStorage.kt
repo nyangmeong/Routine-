@@ -48,6 +48,16 @@ object RunStorage {
         }
     }
 
+    fun saveBytes(context: Context, folder: String, fileName: String, bytes: ByteArray): File? {
+        val d = dir(context, folder) ?: return null
+        return try {
+            File(d, fileName).apply { writeBytes(bytes) }
+        } catch (e: IOException) {
+            SrLog.e(TAG, "파일 저장 실패: $folder/$fileName", e)
+            null
+        }
+    }
+
     fun savePng(context: Context, folder: String, fileName: String, bmp: Bitmap): File? {
         val d = dir(context, folder) ?: return null
         val f = File(d, fileName)

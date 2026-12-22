@@ -180,7 +180,7 @@ class RecipeRecorder(private val service: RoutineAccessibilityService) {
         if (pkg != currentPkg) onAppShown(pkg)
         val node = event.source
         val (selector, note, desc) = selectorFor(node, event)
-        val target = selectorJson(selector)
+        val target = selector.toJson()
         synchronized(lock) {
             // 같은 화면에서 누른 요소가 여러 개 매치되면 몇 번째인지 적는다 (누르기 직전 화면 기준)
             val snap = lastSnapshot
@@ -209,7 +209,7 @@ class RecipeRecorder(private val service: RoutineAccessibilityService) {
             return Triple(sel, null, "'$label'")
         }
         val id = node?.viewIdResourceName.orEmpty()
-        if (id.isNotEmpty() && isStableId(id)) return Triple(Selector(resourceId = id), null, "id=$id")
+        if (id.isNotEmpty() && Selector.isStableId(id)) return Triple(Selector(resourceId = id), null, "id=$id")
         return Triple(Selector(className = cls.ifEmpty { "View" }), "글자/id 없는 요소 ($cls). 다시 찾기 어려움 → AI 복구 필요", cls)
     }
 
@@ -222,17 +222,6 @@ class RecipeRecorder(private val service: RoutineAccessibilityService) {
             firstLabel(c, depth + 1)?.let { return it }
         }
         return null
-    }
-
-    /** 실행할 때마다 바뀌는 id(갤스 WebView의 gmp-uuid 등)는 쓰지 않는다 */
-    private fun isStableId(id: String) =
-        !id.startsWith("gmp-") && !Regex("[0-9a-f]{8}-[0-9a-f]{4}").containsMatchIn(id) && !Regex("\\d{5,}").containsMatchIn(id)
-
-    private fun selectorJson(s: Selector) = JSONObject().apply {
-        if (s.textAny.isNotEmpty()) put("textAny", JSONArray(s.textAny))
-        if (s.textContains.isNotEmpty()) put("textContains", if (s.textContains.size == 1) s.textContains[0] else JSONArray(s.textContains))
-        s.resourceId?.let { put("resourceId", it) }
-        s.className?.let { put("className", it) }
     }
 
     /** 녹화 결과 → 레시피 JSON. 단계가 없으면 null */

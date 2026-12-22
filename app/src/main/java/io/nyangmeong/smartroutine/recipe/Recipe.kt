@@ -20,7 +20,24 @@ data class Recipe(
     val steps: List<Step>,
     /** 이 레시피만의 결과 알림 문구. 없는 항목은 앱 설정값을 쓴다 (AppSettings 참고) */
     val notify: NotifyTexts = NotifyTexts(),
+    /** 이 레시피의 AI 복구 방식. null이면 앱 설정값 (AiSettings.mode) */
+    val ai: AiMode? = null,
+    /** 전체 제한 시간(초). 넘으면 갇힌 것으로 보고 실패 처리. null이면 앱 설정값 (AppSettings.maxRunSec) */
+    val maxRunSec: Int? = null,
 )
+
+/** AI 복구 방식. [key]는 레시피 JSON과 설정에 저장하는 값 */
+enum class AiMode(val key: String, val label: String) {
+    /** 글자 있는 화면은 로컬 먼저, 없으면(게임) 클라우드 먼저. 안 되면 다른 쪽 */
+    AUTO("auto", "자동"),
+    LOCAL("local", "로컬만"),
+    CLOUD("cloud", "클라우드만"),
+    OFF("off", "끄기");
+
+    companion object {
+        fun of(key: String?): AiMode? = entries.firstOrNull { it.key == key }
+    }
+}
 
 data class NotifyTexts(val success: String? = null, val fail: String? = null, val stopped: String? = null)
 
@@ -54,6 +71,21 @@ data class Selector(
         if (textAny.isNotEmpty() && textAny.none { it.trim() == t }) return false
         if (textContains.isNotEmpty() && textContains.none { t.contains(it) }) return false
         return true
+    }
+
+    /** 레시피 JSON의 "target" 형식 (녹화·AI 개선이 저장할 때 씀) */
+    fun toJson(): JSONObject = JSONObject().apply {
+        if (textAny.isNotEmpty()) put("textAny", JSONArray(textAny))
+        if (textContains.isNotEmpty()) put("textContains", if (textContains.size == 1) textContains[0] else JSONArray(textContains))
+        resourceId?.let { put("resourceId", it) }
+        className?.let { put("className", it) }
+        if (index != 0) put("index", index)
+    }
+
+    companion object {
+        /** 실행할 때마다 바뀌는 id(갤스 WebView의 gmp-uuid 등)는 레시피에 쓰지 않는다 */
+        fun isStableId(id: String) =
+            !id.startsWith("gmp-") && !Regex("[0-9a-f]{8}-[0-9a-f]{4}").containsMatchIn(id) && !Regex("\\d{5,}").containsMatchIn(id)
     }
 
     override fun toString(): String = buildList {
@@ -165,6 +197,8 @@ object RecipeParser {
                         stopped = n.optString("stopped").ifBlank { null },
                     )
                 } ?: NotifyTexts(),
+                ai = o.optString("ai").ifBlank { null }?.let { AiMode.of(it) ?: throw RecipeFormatException("$source: ai는 auto/local/cloud/off 중 하나") },
+                maxRunSec = if (o.has("maxRunSec")) o.getInt("maxRunSec").also { if (it < 10) throw RecipeFormatException("$source: maxRunSec는 10초 이상") } else null,
             )
         } catch (e: RecipeFormatException) {
             throw e

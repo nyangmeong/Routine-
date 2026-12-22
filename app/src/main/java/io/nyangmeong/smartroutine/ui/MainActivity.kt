@@ -45,6 +45,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
@@ -140,6 +141,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Notifier.ensureChannels(this)
+        RecipeRepository.removeOldGraphFiles(this)
         setContent {
             AppTheme {
                 Screen(state)
@@ -309,7 +311,7 @@ class MainActivity : ComponentActivity() {
                 text = {
                     Text(
                         names.joinToString("\n") { "· $it" } +
-                            "\n\n휴지통에 ${RecipeRepository.BACKUP_KEEP_DAYS}일 보관되어 되살릴 수 있습니다. 내장 레시피는 숨깁니다.",
+                            "\n\n휴지통에 ${RecipeRepository.BACKUP_KEEP_DAYS}일 보관되어 되살릴 수 있습니다.",
                     )
                 },
                 confirmButton = {
@@ -323,7 +325,21 @@ class MainActivity : ComponentActivity() {
         val ready = s.a11yConnected && s.a11yCanRead && s.notifGranted
         Scaffold(
             bottomBar = {
-                NavigationBar {
+                val sel = selection
+                // 선택 중엔 아래 탭 대신 삭제 막대 (손가락 닿는 곳, 목록을 내리지 않아도 됨)
+                if (tab == 0 && sel != null) NavigationBar {
+                    NavigationBarItem(
+                        selected = false,
+                        enabled = sel.isNotEmpty(),
+                        onClick = { confirmBulkDelete = true },
+                        icon = { Icon(Icons.Filled.Delete, contentDescription = null) },
+                        label = { Text("삭제") },
+                        colors = NavigationBarItemDefaults.colors(
+                            unselectedIconColor = MaterialTheme.colorScheme.error,
+                            unselectedTextColor = MaterialTheme.colorScheme.error,
+                        ),
+                    )
+                } else NavigationBar {
                     listOf(Icons.AutoMirrored.Filled.List to "레시피", Icons.Filled.Record to "녹화", Icons.Filled.Settings to "설정").forEachIndexed { i, (icon, label) ->
                         NavigationBarItem(
                             selected = tab == i,
@@ -386,20 +402,10 @@ class MainActivity : ComponentActivity() {
                 Box {
                     var menu by remember { mutableStateOf(false) }
                     IconButton(onClick = { menu = true }) { Icon(Icons.Filled.MoreVert, contentDescription = "옵션") }
-                    DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                        DropdownMenuItem(
-                            text = { Text("선택") },
-                            enabled = s.recipes.isNotEmpty(),
-                            onClick = { menu = false; selection = emptySet() },
-                        )
-                        DropdownMenuItem(
-                            text = { Text("휴지통") },
-                            onClick = { menu = false; startActivity(TrashActivity.intent(this@MainActivity)) },
-                        )
-                        DropdownMenuItem(
-                            text = { Text("로그") },
-                            onClick = { menu = false; startActivity(LogActivity.intent(this@MainActivity)) },
-                        )
+                    AppMenu(expanded = menu, onDismiss = { menu = false }) {
+                        AppMenuItem("선택", enabled = s.recipes.isNotEmpty(), onClick = { menu = false; selection = emptySet() })
+                        AppMenuItem("휴지통", onClick = { menu = false; startActivity(TrashActivity.intent(this@MainActivity)) })
+                        AppMenuItem("로그", onClick = { menu = false; startActivity(LogActivity.intent(this@MainActivity)) })
                     }
                 }
             } else {
@@ -473,30 +479,28 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
-        if (sel != null) Button(
-            onClick = { confirmBulkDelete = true },
-            enabled = sel.isNotEmpty(),
-            modifier = Modifier.fillMaxWidth(),
-            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
-        ) { Text("선택한 ${sel.size}개 삭제") }
         s.errors.forEach { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
 
         s.last?.let { last ->
-            HorizontalDivider()
-            Text("마지막 실행", style = MaterialTheme.typography.titleSmall)
-            val at = SimpleDateFormat("MM-dd HH:mm:ss", Locale.KOREA).format(Date(last.at))
+            Text("마지막 실행", style = MaterialTheme.typography.titleSmall, modifier = Modifier.padding(top = 8.dp))
+            val at = SimpleDateFormat("MM-dd HH:mm", Locale.KOREA).format(Date(last.at))
             val name = s.recipes.firstOrNull { it.id == last.recipeId }?.name ?: last.recipeId
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(
-                    if (last.success) Icons.Filled.CheckCircle else Icons.Filled.Warning,
-                    contentDescription = if (last.success) "성공" else "실패",
-                    tint = if (last.success) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
-                    modifier = Modifier.size(18.dp),
-                )
-                Text("$name · $at", Modifier.padding(start = 6.dp))
+            // 누르면 실행 기록(로그) 화면
+            Card(Modifier.fillMaxWidth().clickable { startActivity(LogActivity.intent(this@MainActivity)) }) {
+                Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        if (last.success) Icons.Filled.CheckCircle else Icons.Filled.Warning,
+                        contentDescription = if (last.success) "성공" else "실패",
+                        tint = if (last.success) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
+                        modifier = Modifier.size(20.dp),
+                    )
+                    Column(Modifier.weight(1f).padding(start = 12.dp)) {
+                        Text(name, style = MaterialTheme.typography.titleSmall)
+                        Text("$at · ${last.message}", style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2)
+                    }
+                }
             }
-            Text(last.message, style = MaterialTheme.typography.bodySmall)
-            if (last.files.isNotEmpty()) Hint("파일: ${last.files}")
         }
     }
 
@@ -569,7 +573,7 @@ class MainActivity : ComponentActivity() {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("AI 복구", style = MaterialTheme.typography.titleMedium)
                 Text(
-                    "레시피의 버튼을 못 찾으면 AI가 화면을 보고 대신 찾습니다. 성공한 실행에서 찾은 것은 레시피에 저장합니다 (고치기 전 파일은 recipes/backup/).",
+                    "레시피의 버튼을 못 찾으면 AI가 화면을 보고 대신 찾습니다. 성공한 실행에서 찾은 것은 레시피에 저장합니다.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

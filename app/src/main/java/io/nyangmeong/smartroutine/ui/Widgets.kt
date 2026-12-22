@@ -35,6 +35,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.DpOffset
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 
 @Composable
 fun SwitchRow(title: String, sub: String?, checked: Boolean, onChange: (Boolean) -> Unit) {
@@ -71,3 +77,32 @@ fun IconTextButton(icon: ImageVector, text: String, onClick: () -> Unit, modifie
         Text(text)
     }
 }
+
+/**
+ * 앱 공통 ⋮ 메뉴. 기본 메뉴는 화면 끝에 붙고 좌우 여백이 좁아 보여서
+ * 둥근 모서리·조금 밝은 바탕·넉넉한 좌우 여백으로 맞춘다. [offset]으로 화면 끝에서 띄운다
+ */
+@Composable
+fun AppMenu(
+    expanded: Boolean,
+    onDismiss: () -> Unit,
+    offset: DpOffset = DpOffset(0.dp, 4.dp),
+    content: @Composable ColumnScope.() -> Unit,
+) = DropdownMenu(
+    expanded = expanded,
+    onDismissRequest = onDismiss,
+    offset = offset,
+    shape = RoundedCornerShape(12.dp),
+    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+    content = content,
+)
+
+@Composable
+fun AppMenuItem(text: String, onClick: () -> Unit, enabled: Boolean = true, color: Color = Color.Unspecified) =
+    DropdownMenuItem(
+        text = { Text(text, style = MaterialTheme.typography.bodyLarge, color = if (enabled) color else Color.Unspecified) },
+        onClick = onClick,
+        enabled = enabled,
+        modifier = Modifier.widthIn(min = 168.dp),
+        contentPadding = PaddingValues(horizontal = 20.dp),
+    )

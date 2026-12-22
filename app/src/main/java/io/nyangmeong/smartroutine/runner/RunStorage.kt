@@ -63,6 +63,29 @@ object RunStorage {
         }
     }
 
+    /** 실행 결과 스크린샷: 가로세로 절반, JPEG 80% (원본 PNG 약 700KB → 약 100KB 안팎) */
+    const val SHOT_SCALE = 0.5f
+    const val SHOT_QUALITY = 80
+
+    fun saveShot(context: Context, folder: String, fileName: String, bmp: Bitmap): File? {
+        val d = dir(context, folder) ?: return null
+        val f = File(d, fileName)
+        val small = Bitmap.createScaledBitmap(
+            bmp, (bmp.width * SHOT_SCALE).toInt().coerceAtLeast(1), (bmp.height * SHOT_SCALE).toInt().coerceAtLeast(1), true,
+        )
+        return try {
+            f.outputStream().use { out ->
+                if (!small.compress(Bitmap.CompressFormat.JPEG, SHOT_QUALITY, out)) throw IOException("compress()가 false 반환")
+            }
+            f
+        } catch (e: IOException) {
+            SrLog.e(TAG, "스크린샷 저장 실패: $folder/$fileName", e)
+            null
+        } finally {
+            if (small !== bmp) small.recycle()
+        }
+    }
+
     fun savePng(context: Context, folder: String, fileName: String, bmp: Bitmap): File? {
         val d = dir(context, folder) ?: return null
         val f = File(d, fileName)
@@ -105,7 +128,7 @@ object RunStorage {
 
     /**
      * [dir]의 기록을 시각 접두사(yyyyMMdd_HHmmss_)로 묶어 새것부터 [RUNS_MAX]묶음, [RUNS_KEEP_DAYS]일까지 남긴다.
-     * 한 실행의 .txt·.png·_step.png는 같은 시각이라 함께 남거나 함께 지워진다. 이름 형식이 다른 파일은 건드리지 않는다
+     * 한 실행의 .txt·.jpg(.png)·_step.png는 같은 시각이라 함께 남거나 함께 지워진다. 이름 형식이 다른 파일은 건드리지 않는다
      */
     fun pruneRuns(dir: File, now: Long): Int {
         val fmt = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US)

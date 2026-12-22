@@ -132,6 +132,18 @@ object RecipeRepository {
      * 레시피를 지운다. 사용자 파일은 recipes/backup/으로 옮긴다(실수해도 되살릴 수 있게).
      * 내장 레시피는 파일을 지울 수 없으므로 숨긴다. 결과 설명을 돌려준다.
      */
+    /**
+     * 예전 상태 머신 파일(files/graphs/, files/paths/)을 지운다. 이제 상태 머신은 레시피 JSON의 단계 화면에서 그린다.
+     * 성공한 실행이 단계 화면을 다시 적으므로 옮기지 않는다
+     */
+    fun removeOldGraphFiles(context: Context) {
+        val base = context.getExternalFilesDir(null) ?: return
+        for (name in listOf("graphs", "paths")) {
+            val d = java.io.File(base, name)
+            if (d.exists() && d.deleteRecursively()) SrLog.i(TAG, "예전 상태 머신 파일 지움: $name/")
+        }
+    }
+
     fun delete(context: Context, id: String): String {
         val dir = userRecipeDir(context)
         val userFile = source(context, id)?.userFile
@@ -141,11 +153,6 @@ object RecipeRepository {
             backup(dir, id, userFile)
             if (!userFile.delete()) throw IOException("파일을 지우지 못함: ${userFile.absolutePath}")
             parts += "파일은 recipes/backup/에 옮겨 둠 (${BACKUP_KEEP_DAYS}일 보관)"
-        }
-        if (userFile != null || builtIn) {
-            // 실행 기록으로 만든 상태 머신·화면 목록은 다시 실행하면 다시 쌓이므로 같이 지운다
-            StateGraphStore.delete(context, id)
-            PathStore.delete(context, id)
         }
         if (builtIn) {
             setHidden(context, id, true)

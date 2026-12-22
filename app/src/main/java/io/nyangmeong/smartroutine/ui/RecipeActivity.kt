@@ -78,15 +78,14 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.sp
 import io.nyangmeong.smartroutine.SrLog
 import io.nyangmeong.smartroutine.ai.AiSettings
 import io.nyangmeong.smartroutine.recipe.AiMode
-import io.nyangmeong.smartroutine.recipe.PathStore
 import io.nyangmeong.smartroutine.recipe.RecipeParser
 import io.nyangmeong.smartroutine.recipe.RecipeRepository
 import io.nyangmeong.smartroutine.recipe.StateGraph
-import io.nyangmeong.smartroutine.recipe.StateGraphStore
 import io.nyangmeong.smartroutine.recipe.Step
 import io.nyangmeong.smartroutine.runner.RecipeRunner
 import io.nyangmeong.smartroutine.service.RoutineAccessibilityService
@@ -349,23 +348,18 @@ class RecipeActivity : ComponentActivity() {
                         IconButton(onClick = { settingsOpen = true }) { Icon(Icons.Filled.Settings, contentDescription = "레시피 설정") }
                         Box {
                             IconButton(onClick = { menu = true }) { Icon(Icons.Filled.MoreVert, contentDescription = "메뉴") }
-                            DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                                DropdownMenuItem(
-                                    text = { Text("이전 버전") },
-                                    onClick = {
-                                        menu = false
-                                        if (pending) saveNow()
-                                        fromTrash = true
-                                        startActivity(TrashActivity.intent(this@RecipeActivity, id))
-                                    },
-                                )
-                                DropdownMenuItem(
-                                    text = { Text("편집 전으로 되돌리기") },
-                                    enabled = savedOnce,
-                                    onClick = { menu = false; confirmRevert = true },
-                                )
-                                DropdownMenuItem(
-                                    text = { Text(if (builtIn) "삭제 (내장이라 숨김)" else "삭제", color = MaterialTheme.colorScheme.error) },
+                            // 막대 끝 아이콘이라 화면 끝에 붙지 않게 왼쪽으로 조금 띄움
+                            AppMenu(expanded = menu, onDismiss = { menu = false }, offset = DpOffset((-12).dp, 4.dp)) {
+                                AppMenuItem("이전 버전", onClick = {
+                                    menu = false
+                                    if (pending) saveNow()
+                                    fromTrash = true
+                                    startActivity(TrashActivity.intent(this@RecipeActivity, id))
+                                })
+                                AppMenuItem("편집 전으로 되돌리기", enabled = savedOnce, onClick = { menu = false; confirmRevert = true })
+                                AppMenuItem(
+                                    "삭제",
+                                    color = MaterialTheme.colorScheme.error,
                                     onClick = { menu = false; confirmDelete = true },
                                 )
                             }
@@ -404,8 +398,7 @@ class RecipeActivity : ComponentActivity() {
             title = { Text("'${name.ifBlank { id }}' 삭제") },
             text = {
                 Text(
-                    (if (hasUserFile) "휴지통에 ${RecipeRepository.BACKUP_KEEP_DAYS}일 보관되어 되살릴 수 있습니다. " else "") +
-                        (if (builtIn) "내장 레시피는 목록에서 숨기고, 메인 화면에서 다시 보이게 할 수 있습니다. " else "") +
+                    "휴지통에서 되살릴 수 있습니다. " +
                         "모드 및 루틴에 이 바로가기를 넣어 두었다면 그 루틴은 동작하지 않게 됩니다."
                 )
             },
@@ -678,31 +671,26 @@ class RecipeActivity : ComponentActivity() {
 
     // ── 상태 머신 탭 ──
 
-    private class Optimized(val result: StateGraph.Result<JSONObject>, val fromRun: Boolean, val nodes: Int, val edges: Int)
+    private class Optimized(val result: StateGraph.Result<JSONObject>, val nodes: Int, val edges: Int)
 
-    /**
-     * 지금 단계들을 이 레시피의 상태 머신으로 줄여 본다.
-     * 단계마다의 화면은 마지막 성공 실행 기준(없으면 녹화 때 화면). 그래프가 없으면 null
-     */
-    private fun computeOptimized(): Optimized? = runCatching {
-        val g = StateGraphStore.load(this, id)
-        if (g.edges.isEmpty()) return null
-        val steps = RecipeParser.parse(currentJson().toString(), "편집 중 $id").steps
-        val fromRun = PathStore.load(this, id, steps)
-        val screens = fromRun ?: steps.map { (it as? Step.Tap)?.screen }
-        Optimized(g.optimize(steps, screens), fromRun != null, g.nodes.size, g.edges.size)
-    }.onFailure { SrLog.w(TAG, "경로 최적화 계산 실패: ${it.message}") }.getOrNull()
-
-    /** 녹화 때 단계마다 저장한 화면(screen)으로 만든 임시 상태 머신. 실패하면 빈 그래프 */
-    private fun recordedGraph(): StateGraph<JSONObject> = runCatching {
+    /** 편집 중인 레시피 JSON으로 그린 상태 머신 (단계마다 적힌 화면). 간선에는 그 단계 JSON이 붙는다 */
+    private fun currentGraph(): Pair<List<Step>, StateGraph<JSONObject>>? = runCatching {
         val json = currentJson()
-        val arr = json.optJSONArray("steps") ?: JSONArray()
         val steps = RecipeParser.parse(json.toString(), "편집 중 $id").steps
-        val g = StateGraph<JSONObject>()
-        g.record(steps, steps.map { (it as? Step.Tap)?.screen }, (0 until arr.length()).map { arr.optJSONObject(it) }, System.currentTimeMillis())
-        SrLog.i(TAG, "임시 상태 머신 (녹화 화면): $id → 화면 ${g.nodes.size}개, 누르기 ${g.edges.size}개")
-        g
-    }.onFailure { SrLog.w(TAG, "임시 상태 머신 만들기 실패: ${it.message}") }.getOrElse { StateGraph() }
+        val g = StateGraph.fromRecipe(steps) { path ->
+            var arr = json.getJSONArray("steps")
+            for (k in 0 until path.size - 1) arr = arr.getJSONObject(path[k]).getJSONArray("steps")
+            JSONObject(arr.getJSONObject(path.last()).toString())
+        }
+        steps to g
+    }.onFailure { SrLog.w(TAG, "상태 머신 만들기 실패: ${it.message}") }.getOrNull()
+
+    /** 지금 단계들을 이 레시피의 상태 머신으로 줄여 본다. 그릴 이동이 없으면 null */
+    private fun computeOptimized(): Optimized? {
+        val (steps, g) = currentGraph() ?: return null
+        if (g.edges.isEmpty()) return null
+        return Optimized(g.optimize(steps, StateGraph.screens(steps)), g.nodes.size, g.edges.size)
+    }
 
     /** [경로 최적화] 버튼과 미리보기 창 (단계 탭 위) */
     @Composable
@@ -711,7 +699,7 @@ class RecipeActivity : ComponentActivity() {
         OutlinedButton(onClick = {
             if (pending) saveNow()
             val o = computeOptimized()
-            if (o == null) toast("아직 기록이 없습니다. 레시피를 한 번 성공적으로 실행하면 생깁니다.")
+            if (o == null) toast("단계에 화면 정보가 없습니다. 녹화하거나 한 번 성공적으로 실행하면 적힙니다.")
             else if (o.result.changes.isEmpty()) toast("더 짧은 경로가 없습니다 (화면 ${o.nodes}개, 이동 ${o.edges}개 기준)")
             shown = o?.takeIf { it.result.changes.isNotEmpty() }
             SrLog.i(TAG, "경로 최적화 계산: $id → ${o?.result?.changes?.size ?: "기록 없음"}개 구간")
@@ -727,11 +715,10 @@ class RecipeActivity : ComponentActivity() {
                         "\n\n바뀐 뒤:\n" + o.result.items.joinToString("\n") { item ->
                             when (item) {
                                 is StateGraph.Item.Keep -> "· " + describe(items[item.index].obj)
-                                is StateGraph.Item.FromGraph -> "· " + describe(item.edge.step) + " (기록, ${item.edge.count}번 확인)"
+                                is StateGraph.Item.FromGraph -> "· " + describe(item.edge.step) + " (다른 단계에서 가져옴)"
                             }
                         } +
-                        "\n\n탭 바꾸기·뒤로처럼 이동만 하는 누르기만 바꿉니다. " +
-                        (if (o.fromRun) "마지막 성공 실행에서 본 화면 기준." else "녹화 때 화면 기준 (한 번 실행하면 더 정확).") +
+                        "\n\n탭 바꾸기·뒤로처럼 이동만 하는 누르기만 바꿉니다." +
                         " 적용하면 바로 저장되고, 메뉴에서 편집 전으로 되돌릴 수 있습니다."
                 )
             },
@@ -749,7 +736,7 @@ class RecipeActivity : ComponentActivity() {
                     items.addAll(next)
                     changed()
                     saveNow()
-                    SrLog.i(TAG, "경로 최적화 적용: $id $before → ${items.size}단계 (fromRun=${o.fromRun})")
+                    SrLog.i(TAG, "경로 최적화 적용: $id $before → ${items.size}단계 ")
                     toast("$before → ${items.size}단계로 바꿨습니다")
                 }) { Text("적용") }
             },
@@ -759,70 +746,32 @@ class RecipeActivity : ComponentActivity() {
 
     @Composable
     private fun GraphTab() {
-        var graphVersion by remember { mutableIntStateOf(0) }
-        var confirmClear by remember { mutableStateOf(false) }
         var listOpen by remember { mutableStateOf(false) }
-        val stored = remember(graphVersion) { StateGraphStore.load(this, id) }
-        // 아직 성공한 실행이 없으면 녹화 때 단계마다 저장한 화면으로 임시 그림을 만든다 (저장하지 않음)
-        val g = if (stored.nodes.isNotEmpty()) stored else remember(version) { recordedGraph() }
-        val provisional = stored.nodes.isEmpty()
+        val g = remember(version) { currentGraph()?.second ?: StateGraph() }
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             if (g.nodes.isEmpty()) {
-                Hint("그릴 화면 정보가 없습니다. 녹화로 만든 레시피는 녹화 때 화면으로 바로 그려지고, 그 밖의 레시피는 한 번 성공하면 '어느 화면에서 무엇을 누르니 어느 화면'이 여기에 그려집니다 (AI가 찾은 단계는 빼고).")
+                Hint("그릴 화면 정보가 없습니다. 단계마다 누르는 화면(JSON의 screen)으로 그립니다. 녹화로 만들면 바로 적히고, 그 밖의 레시피는 한 번 성공하면 적힙니다.")
                 return@Column
-            }
-            if (provisional) Card(
-                Modifier.fillMaxWidth(),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
-            ) {
-                Text(
-                    "녹화 때 화면으로 그린 임시 그림입니다. 레시피가 한 번 성공하면 실제로 본 화면으로 확정되고 경로 최적화에 쓰입니다.",
-                    Modifier.padding(12.dp),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSecondaryContainer,
-                )
             }
             Text("화면 ${g.nodes.size}개 · 누르기 ${g.edges.size}개", style = MaterialTheme.typography.titleSmall)
             Legend()
             Card(Modifier.fillMaxWidth()) { GraphDiagram(g, Modifier.padding(vertical = 8.dp)) }
-            Hint("굵은 테두리가 처음 기록된 화면입니다. 화살표가 굵을수록 여러 번 확인된 누르기입니다. 경로 최적화(단계 탭)는 실선(이동)만 지름길로 씁니다.")
+            Hint("굵은 테두리가 첫 화면입니다. 조건 블록 안 단계도 이어서 그립니다. 경로 최적화(단계 탭)는 실선(이동)만 지름길로 씁니다.")
 
             TextButton(onClick = { listOpen = !listOpen }) { Text(if (listOpen) "목록 접기" else "목록으로 보기") }
             if (listOpen) g.nodes.forEach { n ->
-                val out = g.edges.filter { it.from == n.id }.sortedByDescending { it.count }
+                val out = g.edges.filter { it.from == n.id }
                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(n.hint.name, style = MaterialTheme.typography.bodyMedium)
-                    if (out.isEmpty()) Hint("   (여기서 나간 기록 없음)")
+                    if (out.isEmpty()) Hint("   (여기서 나가는 누르기 없음)")
                     out.forEach { e ->
                         val to = g.nodes.firstOrNull { it.id == e.to }?.hint?.name ?: e.to
-                        val date = java.text.SimpleDateFormat("MM-dd", java.util.Locale.KOREA).format(java.util.Date(e.last))
-                        Hint("   '${e.sig}' → $to · ${if (g.isNav(e)) "이동" else "동작"} · ${e.count}번 · $date")
+                        Hint("   '${e.sig}' → $to · ${if (g.isNav(e)) "이동" else "동작"}" + if (e.count > 1) " · ${e.count}번" else "")
                     }
                 }
             }
-            if (!provisional) OutlinedButton(
-                onClick = { confirmClear = true },
-                modifier = Modifier.fillMaxWidth(),
-                colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
-            ) { Text("기록 지우기") }
-            Hint("화면은 앱·액티비티·제목·선택된 탭으로만 구분합니다 (화면 안 글자는 저장 안 함). 누르기 기록은 최대 ${StateGraph.MAX_EDGES}개, 60일 넘게 안 쓰면 지웁니다.")
+            Hint("레시피 JSON의 단계 화면(screen)으로 그립니다. 화면은 앱·액티비티·제목·선택된 탭으로만 구분합니다 (화면 안 글자는 저장 안 함). 성공한 실행이 실제로 본 화면으로 고쳐 적습니다.")
         }
-
-        if (confirmClear) AlertDialog(
-            onDismissRequest = { confirmClear = false },
-            title = { Text("상태 머신 기록 지우기") },
-            text = { Text("이 레시피의 화면·누르기 기록을 지웁니다. 다음 성공 실행부터 다시 쌓입니다.") },
-            confirmButton = {
-                TextButton(onClick = {
-                    confirmClear = false
-                    StateGraphStore.delete(this, id)
-                    PathStore.delete(this, id)
-                    SrLog.i(TAG, "상태 머신 기록 지움: $id")
-                    graphVersion++
-                }) { Text("지우기", color = MaterialTheme.colorScheme.error) }
-            },
-            dismissButton = { TextButton(onClick = { confirmClear = false }) { Text("취소") } },
-        )
     }
 
     @Composable

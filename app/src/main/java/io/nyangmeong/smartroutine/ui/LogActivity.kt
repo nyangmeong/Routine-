@@ -57,7 +57,7 @@ import java.util.Locale
 
 /**
  * 실행 기록 보기: files/runs/의 기록 파일(<시각>_<레시피 id>.txt)을 최근 것부터 보여 주고,
- * 누르면 내용과 같은 이름의 결과 스크린샷(.png)을 보여 준다.
+ * 누르면 내용과 같은 이름의 결과 스크린샷(.jpg, 예전 기록은 .png)을 보여 준다.
  * AI에게 보낸 질문 기록(…_gemma_r1.txt 등)은 '결과:' 줄이 없어서 따로 거른다.
  */
 class LogActivity : ComponentActivity() {
@@ -187,7 +187,8 @@ class LogActivity : ComponentActivity() {
             }
         }
         val png = remember(e) {
-            File(e.file.parentFile, e.file.name.removeSuffix(".txt") + ".png").takeIf { it.exists() }
+            val base = e.file.name.removeSuffix(".txt")
+            listOf(".jpg", ".png").map { File(e.file.parentFile, base + it) }.firstOrNull { it.exists() }
                 ?.let { f -> runCatching { BitmapFactory.decodeFile(f.path)?.asImageBitmap() }.getOrNull() }
         }
         Column(

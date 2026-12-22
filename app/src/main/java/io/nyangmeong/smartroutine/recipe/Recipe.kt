@@ -73,7 +73,7 @@ data class ScreenHint(
         private val DIGITS = Regex("[0-9]+")
 
         /** 화면 위쪽 ←(위로/뒤로) 버튼의 설명 */
-        val BACK_LABELS = setOf("위로 이동", "뒤로", "뒤로 이동", "뒤로 가기", "Navigate up", "Back")
+        val BACK_LABELS = setOf("위로 이동", "상위 메뉴로 이동", "뒤로", "뒤로 이동", "뒤로 가기", "Navigate up", "Back")
 
         /**
          * 탭 이름에서 바뀌는 부분을 뺀다: 배지 문구("메뉴, 새 콘텐츠 사용 가능" → "메뉴", "구독: 새로운 콘텐츠 이용 가능" → "구독"),
@@ -147,6 +147,23 @@ data class Selector(
         /** 실행할 때마다 바뀌는 id(갤스 WebView의 gmp-uuid 등)는 레시피에 쓰지 않는다 */
         fun isStableId(id: String) =
             !id.startsWith("gmp-") && !Regex("[0-9a-f]{8}-[0-9a-f]{4}").containsMatchIn(id) && !Regex("\\d{5,}").containsMatchIn(id)
+
+        /**
+         * AI가 누른 요소의 글자로 다음에도 찾을 수 있는 조건. 짧고 숫자 없는 글자는 그대로(textAny).
+         * 길거나 숫자(개수·날짜)가 든 카드 설명은 " - "·"·"로 나눠 숫자 없는 가장 긴 조각을 포함 조건으로
+         * (YouTube 재생목록 카드 "재생목록 - 보컬로이드, 우타이테 - 공개 - 동영상 553개 - 오늘 업데이트됨" → '보컬로이드, 우타이테').
+         * 쓸 조각이 없으면 null (예: "동영상 553개")
+         */
+        fun stableFor(label: String): Selector? {
+            val t = label.trim()
+            if (t.isEmpty()) return null
+            if (t.length <= 30 && t.none(Char::isDigit)) return Selector(textAny = listOf(t))
+            val part = t.split(Regex("\\s+[-·|•]\\s+|\\n"))
+                .map { it.trim() }
+                .filter { p -> p.length in 2..30 && p.none(Char::isDigit) }
+                .maxByOrNull { it.length } ?: return null
+            return Selector(textContains = listOf(part))
+        }
     }
 
     override fun toString(): String = buildList {
@@ -189,7 +206,7 @@ sealed class Step {
         val scroll: Boolean,
         val timeoutMs: Long,
         val settleMs: Long,
-        /** 녹화 때 이 단계를 한 화면 (없으면 null) */
+        /** 이 단계를 누르는 화면 (녹화 때 적고, 성공한 실행이 실제로 본 화면으로 고친다. 상태 머신은 이것으로 그린다) */
         val screen: ScreenHint? = null,
     ) : Step() {
         override val label get() = (if (optional) "[선택] " else "") + "누르기: $target"
@@ -200,7 +217,13 @@ sealed class Step {
      * [recentMs] > 0이면 지금 화면에 없어도 최근 그 시간 안에 화면/이벤트로 본 글자면 통과
      * (누르면 2~3초 뜨고 사라지는 "출석 체크가 완료되었습니다" 팝업 같은 것).
      */
-    data class Verify(val target: Selector, val timeoutMs: Long, val recentMs: Long = 0) : Step() {
+    data class Verify(
+        val target: Selector,
+        val timeoutMs: Long,
+        val recentMs: Long = 0,
+        /** 확인하는 화면 = 앞 누르기가 도착한 화면 (상태 머신이 마지막 누르기의 도착점을 안다). 성공한 실행이 적는다 */
+        val screen: ScreenHint? = null,
+    ) : Step() {
         override val label get() = "확인: $target"
     }
 
@@ -305,6 +328,7 @@ object RecipeParser {
             parseSelector(o.getJSONObject("target")),
             o.optLong("timeoutMs", DEFAULT_FIND_TIMEOUT),
             o.optLong("recentMs", 0),
+            o.optJSONObject("screen")?.let(ScreenHint::fromJson),
         )
         "wait" -> Step.Wait(o.getLong("ms"))
         "scroll" -> Step.Scroll(o.optString("direction", "down") != "up")

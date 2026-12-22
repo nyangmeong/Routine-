@@ -1,8 +1,12 @@
 package io.nyangmeong.smartroutine.ai
 
 import io.nyangmeong.smartroutine.recipe.AiMode
+import io.nyangmeong.smartroutine.recipe.ScreenHint
 import io.nyangmeong.smartroutine.recipe.Selector
 import io.nyangmeong.smartroutine.recipe.Step as RecipeStep
+import io.nyangmeong.smartroutine.runner.GoalContext
+import io.nyangmeong.smartroutine.runner.GoalOutcome
+import io.nyangmeong.smartroutine.runner.ResumePoint
 import io.nyangmeong.smartroutine.runner.RecoveryContext
 import io.nyangmeong.smartroutine.runner.RecoveryOutcome
 import io.nyangmeong.smartroutine.runner.StepRecovery
@@ -50,9 +54,20 @@ object AiRecovery : StepRecovery {
     /** 글자 있는 요소가 이보다 적으면 "접근성으로 읽히지 않는 화면"으로 본다 */
     private const val MIN_LABELED = 3
 
+    /**
+     * 가로막는 안내·팝업을 닫는 버튼. 이것을 눌러 화면이 바뀌어도 "찾던 것"이 아니다:
+     * YouTube ReVanced 공지 팝업에서 Gemma가 '확인'을 골랐고, 마지막 단계라 확인할 뒤 단계가 없어 '셔플' 대신 성공으로 끝났다 (QA.md T)
+     */
+    private val DISMISS_WORDS = setOf(
+        "확인", "닫기", "취소", "나중에", "다음에", "건너뛰기", "아니요", "괜찮아요", "허용 안함", "거부",
+        "OK", "Ok", "Close", "Cancel", "Dismiss", "Skip", "Not now", "No thanks", "Later", "Got it",
+    )
+
     private val DANGEROUS = listOf(
         "결제", "구매", "삭제", "탈퇴", "해지", "송금", "주문", "제거", "초기화",
         "pay", "buy", "purchase", "delete", "uninstall", "remove", "order", "reset",
+        // 글·영상을 올리거나 만드는 버튼: 목표 복구에서 Gemma가 YouTube '동영상 또는 게시물 만들기'를 고른 적 있음 (QA.md T)
+        "만들기", "게시물", "업로드", "라이브 스트리밍", "실시간 스트리밍", "create", "upload", "post", "go live",
     )
 
     private val ACTIONS = listOf(
@@ -100,34 +115,43 @@ object AiRecovery : StepRecovery {
         object Next : Step()
     }
 
-    override suspend fun recover(ctx: RecoveryContext): RecoveryOutcome {
-        val service = ctx.service
-        val settings = AiSettings.load(service)
-        if (!settings.enabled) return RecoveryOutcome(false, "AI 복구 꺼짐 (앱 설정)")
-        val mode = ctx.recipe.ai ?: settings.mode
-        val modeFrom = if (ctx.recipe.ai != null) "레시피 설정" else "앱 기본값"
-        if (mode == AiMode.OFF) return RecoveryOutcome(false, "AI 복구 꺼짐 (레시피 설정)")
-        val localReady = GemmaLocal.isReady(service)
-        val useLocal = mode != AiMode.CLOUD && localReady
+    /** 이 레시피에 쓸 AI (앱 설정 + 레시피 설정). 쓸 수 없으면 이유 */
+    private class Engines(val settings: AiSettings.Values, val useLocal: Boolean, val useCloud: Boolean, val desc: String)
+
+    private fun engines(context: android.content.Context, recipe: io.nyangmeong.smartroutine.recipe.Recipe): Pair<Engines?, String?> {
+        val settings = AiSettings.load(context)
+        if (!settings.enabled) return null to "AI 복구 꺼짐 (앱 설정)"
+        val mode = recipe.ai ?: settings.mode
+        val modeFrom = if (recipe.ai != null) "레시피 설정" else "앱 기본값"
+        if (mode == AiMode.OFF) return null to "AI 복구 꺼짐 (레시피 설정)"
+        val useLocal = mode != AiMode.CLOUD && GemmaLocal.isReady(context)
         val useCloud = mode != AiMode.LOCAL && settings.cloudReady
         if (!useLocal && !useCloud) {
-            return RecoveryOutcome(
-                false,
-                when (mode) {
-                    AiMode.LOCAL -> "AI 복구 불가: 로컬만 쓰도록 설정됐는데($modeFrom) 로컬 모델이 없음"
-                    AiMode.CLOUD -> "AI 복구 불가: 클라우드만 쓰도록 설정됐는데($modeFrom) API 키가 없음"
-                    else -> "AI 복구 불가: 로컬 모델도 클라우드 키도 없음 (메인 화면 'AI 복구'에서 설정)"
-                },
-            )
+            return null to when (mode) {
+                AiMode.LOCAL -> "AI 복구 불가: 로컬만 쓰도록 설정됐는데($modeFrom) 로컬 모델이 없음"
+                AiMode.CLOUD -> "AI 복구 불가: 클라우드만 쓰도록 설정됐는데($modeFrom) API 키가 없음"
+                else -> "AI 복구 불가: 로컬 모델도 클라우드 키도 없음 (메인 화면 'AI 복구'에서 설정)"
+            }
         }
+        val desc = "[${mode.label}, $modeFrom] (로컬=${if (useLocal) "Gemma" else "안 씀"}, 클라우드=${if (useCloud) settings.cloudModel else "안 씀"})"
+        return Engines(settings, useLocal, useCloud, desc) to null
+    }
+
+    override suspend fun recover(ctx: RecoveryContext): RecoveryOutcome {
+        val service = ctx.service
+        val (eng, why) = engines(service, ctx.recipe)
+        if (eng == null) return RecoveryOutcome(false, why!!)
+        val settings = eng.settings
+        val useLocal = eng.useLocal
+        val useCloud = eng.useCloud
         val run = Run(ctx, settings, useLocal, useCloud, query(ctx.step.target))
-        ctx.note("AI 복구 시작 [${mode.label}, $modeFrom] (로컬=${if (useLocal) "Gemma" else "안 씀"}, 클라우드=${if (useCloud) settings.cloudModel else "안 씀"}), 찾는 것: '${run.query}'")
+        ctx.note("AI 복구 시작 ${eng.desc}, 찾는 것: '${run.query}'")
         val deadline = System.currentTimeMillis() + MAX_RECOVERY_MS
 
         for (round in 1..MAX_ROUNDS) {
             ctx.checkpoint()
             if (System.currentTimeMillis() > deadline) return RecoveryOutcome(false, "AI 복구가 ${MAX_RECOVERY_MS / 1000}초를 넘어 멈춤")
-            val snap = waitForApp(ctx) ?: return RecoveryOutcome(false, "레시피의 앱(${ctx.expectedPackage})이 화면 앞에 없어 AI 복구를 멈춤")
+            val snap = waitForApp(ctx.service, ctx.expectedPackage, ctx.checkpoint) ?: return RecoveryOutcome(false, "레시피의 앱(${ctx.expectedPackage})이 화면 앞에 없어 AI 복구를 멈춤")
 
             // 갇힘 방지: 다른 화면으로 갔다가 앞에서 본 화면으로 돌아왔으면 맴도는 중
             val sig = ScreenPrint.of(snap)
@@ -142,6 +166,7 @@ object AiRecovery : StepRecovery {
             snap.find(ctx.step.target)?.let { e ->
                 ctx.note("원래 요소가 나타남: ${e.toLine()}")
                 if (!service.tap(e)) return RecoveryOutcome(false, "원래 요소 누르기 실패")
+                ctx.aiTapped(sig.hint(), ctx.step.target)
                 learnDismissed(run)
                 return RecoveryOutcome(
                     true,
@@ -165,15 +190,16 @@ object AiRecovery : StepRecovery {
      * AI가 다른 앱을 누르면 안 된다: 홈 화면에서 Gemma가 바탕화면을 누른 적이 있다 (QA.md I4).
      * 기다리는 동안 checkpoint가 "사용자가 다른 앱을 씀"으로 실행을 멈출 수 있다
      */
-    private suspend fun waitForApp(ctx: RecoveryContext): ScreenSnapshot? {
-        val want = ctx.expectedPackage
+    private suspend fun waitForApp(
+        service: io.nyangmeong.smartroutine.service.RoutineAccessibilityService, want: String?, checkpoint: suspend () -> Unit,
+    ): ScreenSnapshot? {
         val until = System.currentTimeMillis() + 3_000
         while (true) {
-            val snap = ScreenReader.snapshot(ctx.service)
+            val snap = ScreenReader.snapshot(service)
             if (want == null || snap.foregroundPackage == want) return snap
             if (System.currentTimeMillis() > until) return null
             delay(500)
-            ctx.checkpoint()
+            checkpoint()
         }
     }
 
@@ -247,16 +273,35 @@ object AiRecovery : StepRecovery {
             if (pick.label.isNotEmpty()) run.dismissed += pick.label
             return Step.Next
         }
+        // ←·뒤로는 이동일 뿐 찾던 것이 아니다. 되돌아간 화면에 다음 단계 요소가 원래 있으면 성공으로 잘못 볼 수 있어 따로 다룬다
+        if (pick.label.trim() in ScreenHint.BACK_LABELS && !ctx.step.target.matchesText(pick.label)) {
+            ctx.note("$what 은(는) 뒤로 가기라 찾던 것이 아님 → 그 화면에서 다시 찾음")
+            run.excluded += pick.label
+            return Step.Next
+        }
+        if (pick.label.trim() in DISMISS_WORDS && !ctx.step.target.matchesText(pick.label)) {
+            ctx.note("$what 은(는) 가로막던 안내를 닫는 버튼 → 닫고 원래 요소를 다시 찾음")
+            run.dismissed += pick.label
+            // 이 복구가 실패하고 목표 복구가 이어 가도 닫기는 남긴다 (뒤 단계가 확인되면 저장). 안 남기면 다음 실행에서
+            // 팝업이 목표 복구로 배운 블록의 조건('내 페이지')을 가려 블록을 건너뛴다 (QA.md T)
+            if (pick.label.length <= LABEL_MAX) ctx.learn(Improvement.InsertDismiss(ctx.path, pick.label, "${stepNo(ctx)}단계 앞에 추가: '${pick.label}' 보이면 누르기"))
+            return Step.Next
+        }
         // 화면이 바뀌었다고 찾던 것이라는 보장은 없다 (Gemma가 옆 탭 '발견'을 고른 적 있음, QA.md I5).
         // 다음 단계의 요소가 나타나는지 미리 보고, 안 나타나면 되돌아가서 다시 고른다
-        val ahead = lookAhead(ctx, tappedAt)
+        val ahead = lookAhead(ctx, tappedAt, before)
         if (ahead == false) {
             ctx.note("$what 을(를) 눌렀지만 다음 단계의 요소가 안 나타남 → 잘못 고름, 되돌아가서 다시")
             if (pick.label.isNotEmpty()) run.excluded += pick.label
             return if (goBack(ctx, ScreenPrint.of(before))) Step.Next
             else Step.Done(RecoveryOutcome(false, "$who 가 고른 $what 이(가) 틀렸고, 원래 화면으로 돌아가지 못함"))
         }
-        learnTarget(ctx, pick.labelEl, before)
+        // 확인할 뒤 단계가 없으면(마지막 단계 등) 글자가 비슷할 때만 찾던 것으로 본다. 아니면 목표 복구가 목표를 보고 이어 간다
+        if (ahead == null && !similar(pick.label, run.query)) {
+            ctx.note("$what 을(를) 눌러 화면이 바뀌었지만, 뒤에 확인할 단계가 없고 '${run.query}' 와(과) 글자가 달라 찾던 것인지 모름")
+            return Step.Done(RecoveryOutcome(false, "$who 가 고른 $what 이(가) 찾던 것인지 확인할 수 없음"))
+        }
+        learnTarget(ctx, pick.labelEl, before)?.let { ctx.aiTapped(ScreenPrint.of(before).hint(), it) }
         learnDismissed(run)
         return Step.Done(RecoveryOutcome(true, "$who 가 $what 을(를) 찾아 누름" + if (ahead == true) " (다음 단계 요소 확인됨)" else ""))
     }
@@ -265,11 +310,16 @@ object AiRecovery : StepRecovery {
      * 다음 단계(누르기·확인)의 요소가 몇 초 안에 나타나는지. 확인할 수 없는 단계(대기, 조건 블록 등)면 null.
      * 다음 단계가 스크롤하며 찾는 단계면 기다리는 뒤쪽 절반 동안 조금 넘겨 본다
      */
-    private suspend fun lookAhead(ctx: RecoveryContext, since: Long): Boolean? {
+    private suspend fun lookAhead(ctx: RecoveryContext, since: Long, before: ScreenSnapshot): Boolean? {
         val (sel, scroll) = when (val n = ctx.nextStep) {
             is RecipeStep.Tap -> if (n.optional) return null else n.target to n.scroll
             is RecipeStep.Verify -> n.target to false
             else -> return null
+        }
+        // 누르기 전에도 보이던 것(하단 탭 '홈' 같은)은 증거가 못 된다: 아무거나 눌러도 보이므로 확인할 수 없음으로 본다
+        if (before.find(sel) != null) {
+            ctx.note("다음 단계 요소가 누르기 전에도 보였음 → 새로 나타났는지로 확인할 수 없음")
+            return null
         }
         val until = System.currentTimeMillis() + LOOK_AHEAD_MS
         var scrolls = 0
@@ -415,7 +465,14 @@ object AiRecovery : StepRecovery {
                 delay(800)
             }
             "back" -> {
-                service.back()
+                // 시스템 뒤로는 앱 첫 화면이면 앱을 닫는다 (YouTube 홈에서 닫혀 실행이 "사용자가 다른 앱으로" 중단됨, QA.md T).
+                // 화면의 ←가 있으면 그것을, 팝업이면 시스템 뒤로, 아니면 목표 복구에 넘긴다
+                val up = snap.elements.firstOrNull { it.desc.trim() in ScreenHint.BACK_LABELS && it.clickable }
+                when {
+                    up != null -> service.tap(up)
+                    snap.popup -> service.back()
+                    else -> return Step.Done(RecoveryOutcome(false, "클라우드 AI는 뒤로 가자고 했지만 ←가 없어 앱이 닫힐 수 있음 → 목표 복구로"))
+                }
                 delay(1500)
             }
             "wait" -> delay(2000)
@@ -423,6 +480,294 @@ object AiRecovery : StepRecovery {
         }
         return Step.Next
     }
+
+    // ── 목표 복구: 레시피대로 안 될 때 목표를 보고 직접 누르며 간다 ──
+
+    private const val MAX_GOAL_TAPS = 6
+    private const val MAX_GOAL_ASKS = 12
+
+    /** 목표 복구에서 한 화면을 아래로 넘기는 최대 횟수, 기다리기 최대 횟수 */
+    private const val MAX_GOAL_SCROLLS = 3
+    private const val MAX_GOAL_WAITS = 2
+
+    /**
+     * 목표 복구에서 요소 말고 고를 수 있는 행동 (PokeClaw 에이전트의 system_key·scroll·wait 참고).
+     * 쓸 수 있을 때만 보여 준다: 뒤로는 앱이 닫히지 않을 때, 넘기기는 넘길 목록이 있을 때
+     */
+    private val GOAL_ACTIONS = linkedMapOf(
+        "back" to "뒤로 가기 (막다른 곳이거나 엉뚱한 화면일 때)",
+        "scroll" to "아래로 넘겨 더 보기 (찾는 것이 화면 아래쪽에 있을 듯할 때)",
+        "wait" to "기다리기 (화면을 불러오는 중일 때)",
+    )
+    private const val MAX_GOAL_MS = 120_000L
+
+    /** 목표 복구에서 막다른 곳이라 되돌아가는 최대 횟수 */
+    private const val MAX_GOAL_BACKS = 2
+
+    /** 목표 복구에서 클라우드 답이 갈렸을 때 가장 높은 것을 누를 최소 확률 (none이 거의 0일 때) */
+    private const val GOAL_SPLIT = 0.3f
+
+    /**
+     * 목표 문장과 지금 화면을 주고 "목표를 이루려면 지금 무엇을 누를까?"를 되풀이한다.
+     * 누를 때마다: 확인 글자가 나오면 도착, 레시피 단계 요소가 보이면 그 단계로 복귀, 화면이 그대로면 그 요소는 빼고 다시.
+     * 화면을 바꾼 누르기는 상태 머신에 넣도록 알린다(잘못 간 길도 지도로는 맞는 정보).
+     * 다른 앱이 열리면 뒤로 돌아오고 그 요소는 뺀다. 결제·구매·삭제 같은 버튼은 후보에 없다
+     */
+    override suspend fun reachGoal(ctx: GoalContext): GoalOutcome {
+        val service = ctx.service
+        val (eng, why) = engines(service, ctx.recipe)
+        if (eng == null) return GoalOutcome.Failed(why!!)
+        ctx.note("목표 복구 시작 ${eng.desc}: ${ctx.situation}")
+        val deadline = System.currentTimeMillis() + MAX_GOAL_MS
+        val taps = mutableListOf<String>()
+        val noEffect = mutableSetOf<String>()
+        // 화면(구조)마다 이미 누른 것: 같은 화면에서 같은 것을 또 누르지 않는다 (YouTube 홈에서 '홈'을 세 번 누름, QA.md T)
+        val triedOn = mutableListOf<Pair<ScreenHint, String>>()
+        var asks = 0
+        var backs = 0
+        var waits = 0
+        // 행동마다 결과 (PokeClaw처럼 누른 뒤 새로 보인 것을 알려 줘서 AI가 길이 맞는지 판단하게)
+        val history = mutableListOf<String>()
+        val scrolledOn = mutableListOf<ScreenHint>()
+        // 시작할 때 이미 보이던 앞 단계 요소는 "새로 나타남"이 아니다
+        val startSnap = ScreenReader.snapshot(service)
+        val seenAtStart = ctx.resume.filter { !it.ahead && startSnap.find(it.target) != null }.map { it.index }.toSet()
+
+        /** 레시피 경로로 돌아올 단계 (요소가 보이거나, 움직인 뒤 그 단계 화면에 옴). 무조건 목표까지 가지 않고 경로에 닿으면 레시피에 맡긴다 */
+        fun resumeOn(snap: ScreenSnapshot): Pair<ResumePoint, String>? {
+            val moved = history.isNotEmpty()
+            ctx.resume.firstOrNull { it.ahead && snap.find(it.target) != null }?.let { return it to "요소가 보임" }
+            if (moved) ctx.resume.firstOrNull { !it.ahead && it.index !in seenAtStart && snap.find(it.target) != null }
+                ?.let { return it to "앞 단계 요소가 다시 나타남" }
+            if (moved) {
+                val here = ScreenPrint.of(snap).hint()
+                // 제목이나 선택된 탭이 있는 화면만: 액티비티만으로는 같은 앱의 다른 화면·팝업도 같게 나온다
+                // (YouTube '셔플' 단계 화면이 '팝업 창'(제목·탭 없음)이라 재생목록 카드 ⋮ 메뉴를 그 화면으로 봄, QA.md T)
+                ctx.resume.firstOrNull { p ->
+                    val h = p.screen
+                    p.ahead && h != null && h.activity != null && (h.heading != null || h.selected.isNotEmpty()) && h.sameScreen(here)
+                }
+                    ?.let { return it to "그 단계 화면(${it.screen!!.name})에 옴" }
+            }
+            return null
+        }
+
+        /**
+         * 막다른 곳(누를 게 없음, AI가 못 고름)이면 한 걸음 되돌아가서 다른 것을 고르게 한다. 방금 누른 것은 그 화면에서 다시 안 누른다([triedOn]).
+         * YouTube 재생목록 카드의 ⋮ 메뉴가 '삭제·수정'뿐이라 멈춘 적 있음 (QA.md T). 팝업이면 시스템 뒤로, 아니면 ←, 없으면 시스템 뒤로
+         */
+        suspend fun backOut(snap: ScreenSnapshot, why: String): Boolean {
+            // 들어온 길이 없으면 팝업일 때만 (앱 첫 화면에서 시스템 뒤로는 앱을 닫는다)
+            if ((taps.isEmpty() && !snap.popup) || backs >= MAX_GOAL_BACKS) return false
+            val up = snap.elements.firstOrNull { it.clickable && it.desc.trim() in ScreenHint.BACK_LABELS }
+            val from = taps.lastOrNull()?.let { "'$it' 전으로" } ?: "팝업을 닫고"
+            ctx.note("$why → $from 되돌아가서 다른 길")
+            if (!snap.popup && up != null) service.tap(up) else service.back()
+            delay(1500)
+            backs++
+            history += "$why → 뒤로 → ${ScreenPrint.of(ScreenReader.snapshot(service)).name}"
+            if (taps.isNotEmpty()) taps.removeAt(taps.lastIndex)
+            return true
+        }
+
+        while (true) {
+            ctx.checkpoint()
+            ctx.reached()?.let { return GoalOutcome.Reached("목표 도착 ($it)" + path(taps), taps.toList()) }
+            val snap = waitForApp(service, ctx.expectedPackage, ctx.checkpoint)
+                ?: return GoalOutcome.Failed("레시피의 앱(${ctx.expectedPackage})이 화면 앞에 없어 멈춤" + path(taps))
+            resumeOn(snap)?.let { (p, why) -> return GoalOutcome.Resume("레시피 ${p.index + 1}단계로 복귀: $why" + path(taps), p.index, taps.toList()) }
+            if (taps.size >= MAX_GOAL_TAPS || asks >= MAX_GOAL_ASKS) return GoalOutcome.Failed("${taps.size}번 눌렀지만 목표에 닿지 못함" + path(taps))
+            if (System.currentTimeMillis() > deadline) return GoalOutcome.Failed("${MAX_GOAL_MS / 1000}초를 넘어 멈춤" + path(taps))
+
+            val here = ScreenPrint.of(snap).hint()
+            val selectedTabs = here.selected.map(ScreenHint::normTab).toSet()
+            val cands = candidates(snap).filter { c ->
+                c.label.isNotEmpty() && c.label !in noEffect &&
+                    // 이미 선택된 탭은 눌러도 그 화면 그대로 (내용만 새로 고침)
+                    !c.element.selected && ScreenHint.normTab(c.label) !in selectedTabs &&
+                    triedOn.none { (h, l) -> l == c.label && h.sameScreen(here) }
+            }
+            if (cands.size < MIN_LABELED) {
+                if (backOut(snap, "누를 만한 것이 거의 없는 화면")) continue
+                return GoalOutcome.Failed("글자 있는 요소가 거의 없는 화면이라 목표 복구를 못 함 (게임 화면은 아직)" + path(taps))
+            }
+            asks++
+            val up = snap.elements.firstOrNull { it.clickable && it.desc.trim() in ScreenHint.BACK_LABELS }
+            val actions = buildSet {
+                // 앱 첫 화면에서 시스템 뒤로는 앱을 닫으므로: 팝업이거나 ←가 있거나 이미 들어온 길이 있을 때만
+                if (snap.popup || up != null || taps.isNotEmpty()) add("back")
+                if (snap.mainScrollable() != null && scrolledOn.count { it.sameScreen(here) } < MAX_GOAL_SCROLLS) add("scroll")
+                if (waits < MAX_GOAL_WAITS) add("wait")
+            }
+            val pick = when (val p = goalPick(ctx, eng, snap, cands, history, noEffect, asks, actions)) {
+                null -> {
+                    if (backOut(snap, "AI가 이 화면에서 고를 것이 없다고 함")) continue
+                    return GoalOutcome.Failed("AI가 목표로 갈 요소를 고르지 못함" + path(taps))
+                }
+                // 확인 단계가 없는 레시피만: AI가 다 됐다고 판단 (검증할 글자가 없어 덜 확실함)
+                Pick.Done -> return GoalOutcome.Reached("AI가 목표를 이뤘다고 판단 (확인 단계가 없어 검증 못 함)" + path(taps), taps.toList())
+                is Pick.Act -> {
+                    when (p.name) {
+                        "back" -> {
+                            ctx.note("[목표 $asks] AI: 뒤로")
+                            if (!snap.popup && up != null) service.tap(up) else service.back()
+                            delay(1500)
+                            // 뒤로 간 길은 배울 길에서 뺀다
+                            if (taps.isNotEmpty()) taps.removeAt(taps.lastIndex)
+                        }
+                        "scroll" -> {
+                            ctx.note("[목표 $asks] AI: 아래로 넘김")
+                            scrolledOn += here
+                            service.scroll(snap.mainScrollable(), forward = true)
+                            delay(1000)
+                        }
+                        else -> {
+                            ctx.note("[목표 $asks] AI: 기다림")
+                            waits++
+                            delay(3000)
+                        }
+                    }
+                    val now = ScreenReader.snapshot(service)
+                    history += "${GOAL_ACTIONS[p.name]!!.substringBefore(" (")} → ${ScreenPrint.of(now).name}" + newOn(snap, now)
+                    continue
+                }
+                is Pick.Tap -> p.c
+            }
+            val before = ScreenPrint.of(snap)
+            val beforeSig = signature(snap)
+            ctx.note("[목표 $asks] '${pick.label}' 누름 (화면 ${before.name})")
+            triedOn += here to pick.label
+            if (!service.tap(pick.element)) return GoalOutcome.Failed("'${pick.label}' 누르기 실패" + path(taps))
+            delay(2000)
+            val after = ScreenReader.snapshot(service)
+            if (after.foregroundPackage != snap.foregroundPackage && after.foregroundPackage != null && after.foregroundPackage != "com.android.systemui") {
+                ctx.note("'${pick.label}' 을(를) 누르니 다른 앱(${after.foregroundPackage})이 열림 → 뒤로 가고 빼고 다시")
+                noEffect += pick.label
+                service.back()
+                delay(1500)
+                continue
+            }
+            val reachedNow = ctx.reached()
+            if (signature(after) == beforeSig && reachedNow == null) {
+                ctx.note("'${pick.label}' 을(를) 눌러도 화면이 그대로 → 빼고 다시")
+                noEffect += pick.label
+                continue
+            }
+            history += "'${pick.label}' 누름 → ${ScreenPrint.of(after).name}" + newOn(snap, after)
+            taps += pick.label
+            ctx.moved(before.hint(), pick.label, ScreenPrint.of(after).hint())
+            if (reachedNow != null) return GoalOutcome.Reached("목표 도착 ($reachedNow)" + path(taps), taps.toList())
+        }
+    }
+
+    private fun path(taps: List<String>) = if (taps.isEmpty()) "" else " — AI가 누른 길: ${taps.joinToString(" → ")}"
+
+    /** AI의 답: 누를 요소, 또는 "다 됐다" (확인 단계가 없는 레시피에서만) */
+    /** 행동 뒤 새로 보인 글자 (짧은 것만 6개까지) */
+    private fun newOn(before: ScreenSnapshot, after: ScreenSnapshot): String {
+        val old = before.elements.map(::labelOf).toSet()
+        val added = after.elements.map(::labelOf).filter { it.isNotEmpty() && it.length <= 20 && it !in old }.distinct().take(6)
+        return if (added.isEmpty()) " (새로 보인 것 없음)" else " (새로 보임: ${added.joinToString(", ")})"
+    }
+
+    private sealed class Pick {
+        class Tap(val c: Cand) : Pick()
+        /** 요소 말고 행동 ([GOAL_ACTIONS]) */
+        class Act(val name: String) : Pick()
+        object Done : Pick()
+    }
+
+    private suspend fun goalPick(
+        ctx: GoalContext, eng: Engines, snap: ScreenSnapshot, cands: List<Cand>, history: List<String>, noEffect: Set<String>, ask: Int,
+        actions: Set<String>,
+    ): Pick? {
+        val canFinish = ctx.allowDone
+        val pool = cands.take(MAX_CHOICES)
+        val text = buildString {
+            append("너는 휴대폰 자동화 도우미다. 레시피 '").append(ctx.recipe.name).append("' 실행 중이다.\n")
+            append("레시피 목표: ").append(ctx.recipe.goal.ifBlank { ctx.recipe.name }).append('\n')
+            append("레시피 흐름:\n").append(ctx.flow).append('\n')
+            append(ctx.situation).append('\n')
+            ctx.verify?.let { append("성공하면 화면에 나오는 글자: ").append(query(it)).append('\n') }
+            append("지금 화면: ").append(ScreenPrint.of(snap).name).append('\n')
+            if (history.isNotEmpty()) {
+                append("지금까지 한 것과 결과:\n")
+                history.forEachIndexed { k, h -> append(k + 1).append(". ").append(h).append('\n') }
+            }
+            if (noEffect.isNotEmpty()) append("눌러도 변화 없던 것: ").append(noEffect.joinToString()).append('\n')
+            append("현재 화면 요소:\n")
+            pool.forEach { append(it.key).append(": ").append(describe(it, snap)).append('\n') }
+            if (actions.isNotEmpty()) {
+                append("요소 말고 할 수 있는 행동:\n")
+                actions.forEach { append(it).append(": ").append(GOAL_ACTIONS[it]).append('\n') }
+            }
+        }
+        val ask1 = "\n레시피 흐름과 목표, 지금까지의 결과를 보고, 막힌 단계의 요소가 있을 화면으로 가거나 목표를 이루려면 지금 할 것 하나만 답하라 (요소 번호 또는 행동 이름). " +
+            "막힌 요소가 어느 화면에 있을지 목표와 녹화 때 화면으로 추론해서 그쪽으로 간다. 이미 선택된 탭이나 지금 화면을 다시 여는 것은 고르지 않는다. 이벤트 참여·동의·확인이 필요하면 그것을 고른다. " +
+            (if (canFinish) "목표가 이미 이뤄졌으면 done. " else "") + "알맞은 것이 없으면 none."
+        // 목표 복구는 여러 단계를 내다봐야 해서 작은 로컬 모델(Gemma E2B)이 약하다: 자동이면 클라우드 먼저, 클라우드 오류일 때만 로컬
+        // (S25: Gemma는 이미 선택된 '홈'을 반복하거나 '만들기'를 골랐고, 같은 질문에 클라우드는 내 페이지 → 재생목록 → 셔플로 감, QA.md T)
+        if (eng.useCloud) {
+            when (val c = goalCloud(ctx, eng, snap, pool, text, canFinish, ask, actions)) {
+                GoalAnswer.Error -> if (!eng.useLocal) return null
+                is GoalAnswer.Got -> return c.pick
+            }
+        }
+        return goalLocal(ctx, pool, text + ask1, canFinish, ask, actions)
+    }
+
+    private sealed class GoalAnswer {
+        class Got(val pick: Pick?) : GoalAnswer()
+        object Error : GoalAnswer()
+    }
+
+    private suspend fun goalLocal(ctx: GoalContext, pool: List<Cand>, prompt: String, canFinish: Boolean, ask: Int, actions: Set<String>): Pick? {
+        io.nyangmeong.smartroutine.runner.RunStorage.saveText(
+            service(ctx), "runs", "${io.nyangmeong.smartroutine.runner.RunStorage.timestamp()}_${ctx.recipe.id}_goal_r$ask.txt", prompt,
+        )
+        val t = System.currentTimeMillis()
+        val answer = try {
+            GemmaLocal.generate(ctx.service, prompt, null, 6, ctx.note, (listOf("e[0-9]+", "none") + actions + (if (canFinish) listOf("done") else emptyList())).joinToString("|"))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            ctx.note("[목표 $ask] 로컬 Gemma 오류: ${e.message}")
+            null
+        }
+        if (answer != null) {
+            ctx.note("[목표 $ask] 로컬 Gemma (${System.currentTimeMillis() - t}ms): $answer")
+            if (answer == "done" && canFinish) return Pick.Done
+            if (answer in actions) return Pick.Act(answer)
+            pool.firstOrNull { it.key == answer }?.let { return Pick.Tap(it) }
+        }
+        return null
+    }
+
+    private suspend fun goalCloud(
+        ctx: GoalContext, eng: Engines, snap: ScreenSnapshot, pool: List<Cand>, text: String, canFinish: Boolean, ask: Int,
+        actions: Set<String>,
+    ): GoalAnswer {
+        val img = if (eng.settings.sendScreenshot) ctx.screenshot() else null
+        val choices = pool.map { Choice(it.key, describe(it, snap)) } + actions.map { Choice(it, GOAL_ACTIONS[it]!!) } + Choice("none", "할 것이 없음") +
+            (if (canFinish) listOf(Choice("done", "목표가 이미 이뤄졌다")) else emptyList())
+        val a = try {
+            CloudDecider.decide(eng.settings, text, img, listOf(CloudDecider.Question("tap", "목표를 이루려면 지금 무엇을 해야 하나? (요소를 누르거나 행동)", choices))).getValue("tap")
+        } catch (e: AiException) {
+            ctx.note("[목표 $ask] 클라우드 오류: ${e.message}" + if (eng.useLocal) " → 로컬로" else "")
+            return GoalAnswer.Error
+        }
+        val names = pool.associate { it.key to "'${it.label}'" }
+        ctx.note("[목표 $ask] 클라우드: ${a.top(3, names)}${if (img != null) " (스크린샷 포함)" else ""}")
+        // 목표로 가는 길은 여럿일 수 있다 (재생목록 카드 0.45 / 그 카드의 ⋮ 0.49, 둘 다 맞는 길, QA.md T).
+        // "누를 게 없다"가 거의 0이면 반을 못 넘어도 가장 높은 것을 누른다. 틀리면 다음 질문에서 고친다
+        val noneP = a.probabilities["none"] ?: 0f
+        if (a.selected == "none" || (a.probability < CLOUD_ACT && !(a.probability >= GOAL_SPLIT && noneP <= 0.1f))) return GoalAnswer.Got(null)
+        if (a.selected == "done" && canFinish) return GoalAnswer.Got(Pick.Done)
+        if (a.selected in actions) return GoalAnswer.Got(Pick.Act(a.selected))
+        return GoalAnswer.Got(pool.firstOrNull { it.key == a.selected }?.let { Pick.Tap(it) })
+    }
+
+    private fun service(ctx: GoalContext) = ctx.service.applicationContext
 
     // ── 공통 ──
 
@@ -542,7 +887,8 @@ object AiRecovery : StepRecovery {
     }
 
     /** 찾던 요소를 다음부터 바로 찾을 수 있게 조건에 그 글자를 더한다 (다시 찾아봐서 같은 요소가 나올 때만) */
-    private fun learnTarget(ctx: RecoveryContext, e: UiElement, snap: ScreenSnapshot) {
+    /** 저장할 새 찾기 조건 (만들 수 없으면 null) */
+    private fun learnTarget(ctx: RecoveryContext, e: UiElement, snap: ScreenSnapshot): Selector? {
         val old = ctx.step.target
         val label = labelOf(e)
         var sel = when {
@@ -551,22 +897,33 @@ object AiRecovery : StepRecovery {
             e.resourceId.isNotEmpty() && Selector.isStableId(e.resourceId) -> Selector(resourceId = e.resourceId)
             else -> {
                 ctx.note("레시피 개선 건너뜀: 고른 요소에 글자도 고정 id도 없음")
-                return
+                return null
             }
         }
         val idx = snap.findAll(sel).indexOf(e)
         if (idx < 0) {
             ctx.note("레시피 개선 건너뜀: 새 조건으로 같은 요소가 다시 찾아지지 않음 ($sel)")
-            return
+            return null
         }
         if (idx > 0) sel = sel.copy(index = idx)
         ctx.learn(Improvement.UpdateTarget(ctx.path, sel, "${stepNo(ctx)}단계 찾기 조건: $old → $sel"))
+        return sel
     }
 
     private fun learnDismissed(run: Run) {
         run.dismissed.distinct().filter { it.length <= LABEL_MAX }.forEach {
             run.ctx.learn(Improvement.InsertDismiss(run.ctx.path, it, "${stepNo(run.ctx)}단계 앞에 추가: '$it' 보이면 누르기"))
         }
+    }
+
+    /**
+     * 글자가 비슷한지: 띄어쓰기 무시하고 한쪽이 다른 쪽을 품을 때만 ('셔플' ↔ '셔플 재생').
+     * 글자가 몇 개 겹치는 것만으로는 안 된다 (짧은 한글은 우연히 겹침). [b]는 "A / B" 처럼 여러 개일 수 있다
+     */
+    private fun similar(a: String, b: String): Boolean {
+        val x = a.filterNot(Char::isWhitespace).lowercase()
+        if (x.isEmpty()) return false
+        return b.split(" / ").map { it.filterNot(Char::isWhitespace).lowercase() }.any { y -> y.isNotEmpty() && (x.contains(y) || y.contains(x)) }
     }
 
     private fun stepNo(ctx: RecoveryContext) = ctx.path.joinToString(".") { (it + 1).toString() }

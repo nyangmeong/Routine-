@@ -44,6 +44,8 @@ data class ScreenSnapshot(
     val activity: String? = null,
     /** 활성 창 제목 (앱이 정하면 화면 이름, 아니면 앱 이름) */
     val windowTitle: String? = null,
+    /** 활성 창이 화면보다 작은 앱 창(팝업 메뉴·대화상자) */
+    val popup: Boolean = false,
 ) {
     /** 텍스트/설명/id가 있거나 누를 수 있는 요소만. 빈 레이아웃 노드는 덤프를 지저분하게 만든다. */
     fun meaningful(): List<UiElement> = elements.filter {
@@ -54,6 +56,7 @@ data class ScreenSnapshot(
         append("foreground=").append(foregroundPackage).append('\n')
         append("activity=").append(activity).append('\n')
         append("windowTitle=").append(windowTitle).append('\n')
+        if (popup) append("popup=true\n")
         append("screen=").append(ScreenPrint.of(this@ScreenSnapshot).let { "${it.name} ${it.key}" }).append('\n')
         append("elements=").append(elements.size).append(" (아래는 의미 있는 요소만)\n")
         meaningful().forEach { append(it.toLine()).append('\n') }
@@ -108,7 +111,13 @@ object ScreenReader {
         }
         // getWindows()는 서비스 연결 직후 등 일부 상황에서 예외를 낼 수 있다.
         val windows = runCatching { service.windows }.getOrDefault(emptyList())
-        val title = roots.firstOrNull()?.let { r -> windows.firstOrNull { it.id == r.windowId }?.title?.toString() }
+        val activeWindow = roots.firstOrNull()?.let { r -> windows.firstOrNull { it.id == r.windowId } }
+        val title = activeWindow?.title?.toString()
+        val popup = activeWindow?.takeIf { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }?.let { w ->
+            val b = Rect().also(w::getBoundsInScreen)
+            val dm = service.resources.displayMetrics
+            b.width() < dm.widthPixels * 0.9f || b.height() < dm.heightPixels * 0.7f
+        } ?: false
         for (w in windows) {
             if (w.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
             if (w.id in seenWindowIds) continue
@@ -126,6 +135,7 @@ object ScreenReader {
             elements = elements,
             activity = pkg?.let { (service as? RoutineAccessibilityService)?.activityOf(it) },
             windowTitle = title,
+            popup = popup,
         )
     }
 

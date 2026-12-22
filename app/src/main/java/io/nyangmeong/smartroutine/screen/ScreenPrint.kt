@@ -95,18 +95,31 @@ data class ScreenPrint(
          */
         private val HEADING_ID = Regex("(?i).*(action_?bar|tool_?bar|app_?bar|header|page)_?title")
 
+        /** 툴바의 ← 버튼 설명. id 없는 툴바 제목(YouTube 재생목록 화면)은 이 버튼 오른쪽 글자로 찾는다 */
+        private val UP_DESC = ScreenHint.BACK_LABELS
+
         fun of(snap: ScreenSnapshot): ScreenPrint {
             val els = snap.elements
             val screenBottom = els.maxOfOrNull { it.bounds.bottom }?.takeIf { it > 0 } ?: 1
-            val selected = els.filter { it.selected }.map(::label).filter { it.isNotEmpty() }.distinct().sorted().take(4)
+            // 바뀌는 부분(배지 문구, 숫자)은 빼고 (ScreenHint.normTab)
+            val selected = els.filter { it.selected }.map { ScreenHint.normTab(label(it)) }.filter { it.isNotEmpty() }.distinct().sorted().take(4)
             val ids = els.mapNotNull { e -> e.resourceId.takeIf { it.isNotEmpty() && Selector.isStableId(it) }?.substringAfter(":id/") }.toSet()
             // 숫자가 든 글자(날짜, 개수, 시각, 가격)는 매번 바뀌므로 뺀다
             val texts = els.map(::label).filter { it.isNotEmpty() && it.length <= MAX_TEXT && it.none(Char::isDigit) }.toSet()
             val heading = els.firstOrNull { e ->
                 e.text.isNotBlank() && e.bounds.top < screenBottom * HEADING_TOP_RATIO &&
                     HEADING_ID.matches(e.resourceId.substringAfter(":id/"))
+            }?.text?.trim()?.take(40) ?: headingNextToUp(els, screenBottom)
+            val headingKey = ScreenHint.normHeading(heading)
+            return ScreenPrint(snap.foregroundPackage, snap.activity, snap.windowTitle, headingKey, selected, ids, texts)
+        }
+
+        private fun headingNextToUp(els: List<UiElement>, screenBottom: Int): String? {
+            val up = els.firstOrNull { it.clickable && it.desc.trim() in UP_DESC && it.bounds.top < screenBottom * HEADING_TOP_RATIO } ?: return null
+            return els.firstOrNull { e ->
+                e.text.isNotBlank() && e.bounds.left >= up.bounds.right - 8 &&
+                    e.bounds.centerY() in up.bounds.top..up.bounds.bottom
             }?.text?.trim()?.take(40)
-            return ScreenPrint(snap.foregroundPackage, snap.activity, snap.windowTitle, heading, selected, ids, texts)
         }
 
         private fun label(e: UiElement) = e.text.ifBlank { e.desc }.trim().replace('\n', ' ')

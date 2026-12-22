@@ -22,8 +22,6 @@ data class Recipe(
     val notify: NotifyTexts = NotifyTexts(),
     /** 이 레시피의 AI 복구 방식. null이면 앱 설정값 (AiSettings.mode) */
     val ai: AiMode? = null,
-    /** 전체 제한 시간(초). 넘으면 갇힌 것으로 보고 실패 처리. null이면 앱 설정값 (AppSettings.maxRunSec) */
-    val maxRunSec: Int? = null,
 )
 
 /** AI 복구 방식. [key]는 레시피 JSON과 설정에 저장하는 값 */
@@ -50,11 +48,55 @@ data class ScreenHint(
     val heading: String? = null,
     val selected: List<String> = emptyList(),
 ) {
+    /**
+     * 같은 화면인지 (경로 줄이기용, 양쪽을 똑같이 본다): 액티비티·제목이 같고, 선택된 탭이 절반 이상 겹침.
+     * 액티비티를 모르면(앱 실행 직후 첫 화면) 액티비티는 비교하지 않는다.
+     * 탭 목록은 읽는 순간에 따라 하나가 빠지기도 해서([혜택] / [갤럭시 스토어·혜택]) 절반 겹침까지 같게 본다
+     */
+    fun sameScreen(o: ScreenHint): Boolean {
+        if (activity != null && o.activity != null && activity != o.activity) return false
+        if (normHeading(heading) != normHeading(o.heading)) return false
+        val a = selected.map(::normTab).filter { it.isNotEmpty() }.toSet()
+        val b = o.selected.map(::normTab).filter { it.isNotEmpty() }.toSet()
+        if (a.isEmpty() || b.isEmpty()) return a.isEmpty() && b.isEmpty()
+        return (a intersect b).size.toFloat() / (a union b).size >= 0.5f
+    }
+
     fun toJson(): JSONObject = JSONObject().apply {
         put("name", name)
         activity?.let { put("activity", it) }
         heading?.let { put("heading", it) }
         if (selected.isNotEmpty()) put("selected", JSONArray(selected))
+    }
+
+    companion object {
+        private val DIGITS = Regex("[0-9]+")
+
+        /** 화면 위쪽 ←(위로/뒤로) 버튼의 설명 */
+        val BACK_LABELS = setOf("위로 이동", "뒤로", "뒤로 이동", "뒤로 가기", "Navigate up", "Back")
+
+        /**
+         * 탭 이름에서 바뀌는 부분을 뺀다: 배지 문구("메뉴, 새 콘텐츠 사용 가능" → "메뉴", "구독: 새로운 콘텐츠 이용 가능" → "구독"),
+         * 숫자("알림 3개" → "알림 #개"). 화면 지문이 날마다 달라지지 않게
+         */
+        fun normTab(s: String): String = s.substringBefore(',').substringBefore(':').trim().replace(DIGITS, "#")
+
+        private val BRACKETS = Regex("""\[[^\]]*]|\([^)]*\)""")
+        private val SPACES = Regex("""\s+""")
+
+        /**
+         * 제목의 숫자(날짜, 개수)는 "#"으로, 괄호 속 글자는 뺀다.
+         * 예: "위클리 출석체크 [명조 워더링 웨이브]" → "위클리 출석체크" (괄호 속 게임 이름이 주마다 바뀜)
+         */
+        fun normHeading(s: String?): String? =
+            s?.replace(BRACKETS, " ")?.replace(DIGITS, "#")?.replace(SPACES, " ")?.trim()?.ifEmpty { null }
+
+        fun fromJson(o: JSONObject): ScreenHint = ScreenHint(
+            name = o.optString("name"),
+            activity = o.optString("activity").ifBlank { null },
+            heading = o.optString("heading").ifBlank { null },
+            selected = o.optJSONArray("selected")?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: emptyList(),
+        )
     }
 }
 
@@ -126,6 +168,14 @@ sealed class Step {
      */
     data class Launch(val packageName: String, val timeoutMs: Long, val fresh: Boolean = true) : Step() {
         override val label get() = "앱 실행: $packageName" + if (fresh) "" else " (이어서)"
+    }
+
+    /**
+     * 링크를 앱으로 연다 (예: YouTube 재생목록 https://www.youtube.com/playlist?list=…).
+     * 이름 없는 카드처럼 눌러서 찾기 어려운 화면을 바로 열 때 쓴다. [packageName]을 주면 그 앱으로만 연다.
+     */
+    data class Open(val url: String, val packageName: String?, val timeoutMs: Long) : Step() {
+        override val label get() = "링크 열기: $url" + (packageName?.let { " ($it)" } ?: "")
     }
 
     /**
@@ -219,7 +269,6 @@ object RecipeParser {
                     )
                 } ?: NotifyTexts(),
                 ai = o.optString("ai").ifBlank { null }?.let { AiMode.of(it) ?: throw RecipeFormatException("$source: ai는 auto/local/cloud/off 중 하나") },
-                maxRunSec = if (o.has("maxRunSec")) o.getInt("maxRunSec").also { if (it < 10) throw RecipeFormatException("$source: maxRunSec는 10초 이상") } else null,
             )
         } catch (e: RecipeFormatException) {
             throw e
@@ -240,6 +289,7 @@ object RecipeParser {
 
     private fun parseStep(o: JSONObject, where: String): Step = when (val action = o.getString("action")) {
         "launch" -> Step.Launch(o.getString("package"), o.optLong("timeoutMs", DEFAULT_LAUNCH_TIMEOUT), o.optBoolean("fresh", true))
+        "open" -> Step.Open(o.getString("url"), o.optString("package").ifBlank { null }, o.optLong("timeoutMs", DEFAULT_LAUNCH_TIMEOUT))
         "tap" -> {
             val optional = o.optBoolean("optional", false)
             Step.Tap(
@@ -248,14 +298,7 @@ object RecipeParser {
                 scroll = o.optBoolean("scroll", false),
                 timeoutMs = o.optLong("timeoutMs", if (optional) DEFAULT_OPTIONAL_TIMEOUT else DEFAULT_FIND_TIMEOUT),
                 settleMs = o.optLong("settleMs", DEFAULT_SETTLE),
-                screen = o.optJSONObject("screen")?.let { sc ->
-                    ScreenHint(
-                        name = sc.optString("name"),
-                        activity = sc.optString("activity").ifBlank { null },
-                        heading = sc.optString("heading").ifBlank { null },
-                        selected = sc.optJSONArray("selected")?.toStringList() ?: emptyList(),
-                    )
-                },
+                screen = o.optJSONObject("screen")?.let(ScreenHint::fromJson),
             )
         }
         "verify" -> Step.Verify(

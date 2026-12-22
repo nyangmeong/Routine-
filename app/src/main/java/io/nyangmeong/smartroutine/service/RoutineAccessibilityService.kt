@@ -248,6 +248,25 @@ class RoutineAccessibilityService : AccessibilityService() {
         }
     }
 
+    /** 링크를 앱으로 연다. 성공하면 열어 줄 앱의 패키지 */
+    fun openUrl(url: String, packageName: String?): Result<String> {
+        val intent = Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        packageName?.let(intent::setPackage)
+        val target = packageName ?: packageManager.resolveActivity(intent, 0)?.activityInfo?.packageName
+            ?: return Result.failure(IllegalStateException("이 링크를 열 앱이 없음: $url"))
+        return try {
+            startActivity(intent)
+            SrLog.i(TAG, "openUrl: $url → $target")
+            Result.success(target)
+        } catch (e: ActivityNotFoundException) {
+            SrLog.e(TAG, "openUrl: $url 열기 실패", e)
+            Result.failure(IllegalStateException("이 링크를 열 앱이 없음 (${packageName ?: "기본 앱"})"))
+        } catch (e: SecurityException) {
+            SrLog.e(TAG, "openUrl: $url 권한 없음", e)
+            Result.failure(e)
+        }
+    }
+
     /** 현재 화면 스크린샷. 실패하면 null (이유는 로그에 남긴다). */
     suspend fun screenshot(): Bitmap? = suspendCancellableCoroutine { cont ->
         val direct = Executor { it.run() }

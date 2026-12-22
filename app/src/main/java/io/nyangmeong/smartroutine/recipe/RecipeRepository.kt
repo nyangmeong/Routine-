@@ -15,6 +15,9 @@ import java.io.IOException
  *
  * 형식이 틀린 파일은 건너뛰고 [LoadResult.errors]에 담아 화면에 보여준다.
  * 내장 레시피는 지울 수 없으므로 "숨김" 목록(설정 "recipes")에 넣어 목록에서 뺀다.
+ *
+ * recipes/backup/ (고치기 전 파일, 지운 레시피)만 [BACKUP_KEEP_DAYS]일·[BACKUP_MAX_BYTES]까지 둔다.
+ * 지우지 않은 레시피 파일은 기한 없이 그대로 있다.
  */
 object RecipeRepository {
     private const val TAG = "RecipeRepo"
@@ -22,6 +25,10 @@ object RecipeRepository {
 
     private const val PREFS = "recipes"
     private const val KEY_HIDDEN = "hidden"
+    private const val KEY_ORDER = "order"
+
+    const val BACKUP_KEEP_DAYS = 30
+    const val BACKUP_MAX_BYTES = 2L * 1024 * 1024
 
     data class LoadResult(val recipes: List<Recipe>, val errors: List<String>, val hidden: List<String> = emptyList())
 
@@ -55,7 +62,7 @@ object RecipeRepository {
             SrLog.w(TAG, "외부 저장소를 쓸 수 없어 사용자 레시피 폴더를 건너뜀")
         } else {
             if (!dir.exists() && !dir.mkdirs()) SrLog.w(TAG, "사용자 레시피 폴더 생성 실패: $dir")
-            dir.listFiles { f -> f.isFile && f.name.endsWith(".json") }?.forEach { f ->
+            dir.listFiles { f -> f.isFile && f.name.endsWith(".json") }?.sortedBy { it.name }?.forEach { f ->
                 try {
                     val r = RecipeParser.parse(f.readText(), f.name)
                     if (byId.containsKey(r.id)) SrLog.i(TAG, "사용자 레시피가 내장 레시피를 덮어씀: ${r.id}")
@@ -69,8 +76,11 @@ object RecipeRepository {
 
         val hidden = hidden(context).filter { byId.containsKey(it) }
         hidden.forEach { byId.remove(it) }
-        SrLog.i(TAG, "loadAll: ${byId.size}개 로드 (${byId.keys}), 숨김 $hidden, 오류 ${errors.size}개")
-        return LoadResult(byId.values.toList(), errors, hidden)
+        // 사용자가 끌어서 정한 순서. 순서에 없는 레시피(새로 녹화한 것 등)는 뒤에
+        val order = order(context).withIndex().associate { (i, id) -> id to i }
+        val list = byId.values.withIndex().sortedBy { (i, r) -> order[r.id] ?: (order.size + i) }.map { it.value }
+        SrLog.i(TAG, "loadAll: ${list.size}개 로드 (${list.map { it.id }}), 숨김 $hidden, 오류 ${errors.size}개")
+        return LoadResult(list, errors, hidden)
     }
 
     fun find(context: Context, id: String): Recipe? = loadAll(context).recipes.find { it.id == id }
@@ -101,14 +111,15 @@ object RecipeRepository {
     /**
      * 레시피 JSON을 사용자 폴더에 저장한다. 형식을 먼저 검증하고, 기존 사용자 파일은 recipes/backup/에 남긴다.
      * 내장 레시피면 같은 id로 새 파일을 만들어 덮어쓴다. 숨겨 둔 id면 다시 보이게 한다.
+     * [backup]이 false면 백업 없이 덮어쓴다 (편집 화면의 자동 저장: 편집을 시작할 때 한 번만 백업)
      */
-    fun save(context: Context, id: String, json: String): File {
+    fun save(context: Context, id: String, json: String, backup: Boolean = true): File {
         val parsed = RecipeParser.parse(json, "저장할 레시피 $id")
         require(parsed.id == id) { "레시피 id를 바꿀 수 없음 ($id → ${parsed.id})" }
         val dir = userRecipeDir(context) ?: throw IOException("외부 저장소를 쓸 수 없음")
         dir.mkdirs()
         val existing = source(context, id)?.userFile
-        existing?.let { backup(dir, id, it) }
+        if (backup) existing?.let { backup(dir, id, it) }
         val file = existing ?: File(dir, "$id.json")
         file.writeText(json)
         setHidden(context, id, false)
@@ -129,7 +140,12 @@ object RecipeRepository {
         if (userFile != null && dir != null) {
             backup(dir, id, userFile)
             if (!userFile.delete()) throw IOException("파일을 지우지 못함: ${userFile.absolutePath}")
-            parts += "파일은 recipes/backup/에 옮겨 둠"
+            parts += "파일은 recipes/backup/에 옮겨 둠 (${BACKUP_KEEP_DAYS}일 보관)"
+        }
+        if (userFile != null || builtIn) {
+            // 실행 기록으로 만든 상태 머신·화면 목록은 다시 실행하면 다시 쌓이므로 같이 지운다
+            StateGraphStore.delete(context, id)
+            PathStore.delete(context, id)
         }
         if (builtIn) {
             setHidden(context, id, true)
@@ -141,12 +157,29 @@ object RecipeRepository {
         return parts.joinToString(", ")
     }
 
+    private fun order(context: Context): List<String> =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_ORDER, null)
+            ?.split('\n')?.filter { it.isNotBlank() }.orEmpty()
+
+    /** 메인 화면 목록 순서를 저장한다 (바로가기 순서도 따라감) */
+    fun setOrder(context: Context, ids: List<String>) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(KEY_ORDER, ids.joinToString("\n")).apply()
+        SrLog.i(TAG, "순서 저장: $ids")
+        ShortcutPublisher.publish(context, loadAll(context).recipes)
+    }
+
     fun hidden(context: Context): Set<String> =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getStringSet(KEY_HIDDEN, emptySet()).orEmpty()
 
     fun unhideAll(context: Context) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().remove(KEY_HIDDEN).apply()
         SrLog.i(TAG, "숨긴 내장 레시피 모두 다시 보이기")
+    }
+
+    fun unhide(context: Context, id: String) {
+        setHidden(context, id, false)
+        SrLog.i(TAG, "숨긴 내장 레시피 다시 보이기: $id")
+        ShortcutPublisher.publish(context, loadAll(context).recipes)
     }
 
     private fun setHidden(context: Context, id: String, value: Boolean) {
@@ -159,5 +192,64 @@ object RecipeRepository {
     private fun backup(dir: File, id: String, file: File) {
         val backupDir = File(dir, "backup").apply { mkdirs() }
         file.copyTo(File(backupDir, "${id}_${RunStorage.timestamp()}.json"), overwrite = true)
+        pruneBackups(context = null, backupDir = backupDir)
+    }
+
+    /**
+     * 휴지통·이전 버전에 보일 백업 하나. [deleted] = 같은 id의 레시피가 지금 없음(지운 레시피)
+     */
+    data class Backup(val file: File, val id: String, val name: String, val steps: Int, val at: Long, val deleted: Boolean)
+
+    /** recipes/backup/의 백업들 (새것부터). 읽을 수 없는 파일은 건너뛰고 로그 */
+    fun listBackups(context: Context): List<Backup> {
+        val bdir = userRecipeDir(context)?.let { File(it, "backup") } ?: return emptyList()
+        val live = loadAll(context).let { r -> r.recipes.map { it.id }.toSet() + r.hidden }
+        return bdir.listFiles { f -> f.isFile && f.name.endsWith(".json") }.orEmpty().mapNotNull { f ->
+            runCatching {
+                val o = org.json.JSONObject(f.readText())
+                val id = o.getString("id")
+                Backup(f, id, o.optString("name", id), o.optJSONArray("steps")?.length() ?: 0, f.lastModified(), id !in live)
+            }.onFailure { SrLog.w(TAG, "백업 읽기 실패: ${f.name} — ${it.message}") }.getOrNull()
+        }.sortedByDescending { it.at }
+    }
+
+    /**
+     * 백업을 되살린다: 같은 id의 지금 파일은 백업으로 남기고(바꿔치기), 되살린 백업 파일은 휴지통에서 뺀다.
+     * 되살린 레시피 id를 돌려준다
+     */
+    fun restoreBackup(context: Context, file: File): String {
+        val json = file.readText()
+        val r = RecipeParser.parse(json, file.name)
+        save(context, r.id, json)
+        if (!file.delete()) SrLog.w(TAG, "되살린 백업을 지우지 못함: ${file.name}")
+        SrLog.i(TAG, "백업 되살림: ${file.name} → ${r.id}")
+        return r.id
+    }
+
+    fun deleteBackups(files: List<File>): Int {
+        val n = files.count { it.delete() }
+        SrLog.i(TAG, "백업 영구 삭제: $n/${files.size}개")
+        return n
+    }
+
+    /**
+     * 백업 정리: [BACKUP_KEEP_DAYS]일 지난 것을 지우고, 합이 [BACKUP_MAX_BYTES]를 넘으면 오래된 것부터 지운다.
+     * 앱을 열 때와 백업을 만들 때 부른다. 지운 개수
+     */
+    fun pruneBackups(context: Context?, backupDir: File? = null, now: Long = System.currentTimeMillis()): Int {
+        val bdir = backupDir ?: context?.let { userRecipeDir(it) }?.let { File(it, "backup") } ?: return 0
+        val files = bdir.listFiles { f -> f.isFile }?.sortedByDescending { it.lastModified() } ?: return 0
+        val maxAge = BACKUP_KEEP_DAYS * 24L * 3600 * 1000
+        var total = 0L
+        var removed = 0
+        for (f in files) {
+            total += f.length()
+            val old = now - f.lastModified() > maxAge
+            if (old || total > BACKUP_MAX_BYTES) {
+                if (f.delete()) removed++ else SrLog.w(TAG, "백업 정리: 지우지 못함 ${f.name}")
+            }
+        }
+        if (removed > 0) SrLog.i(TAG, "백업 정리: ${removed}개 지움 (${BACKUP_KEEP_DAYS}일·${BACKUP_MAX_BYTES / 1024}KB 넘은 것)")
+        return removed
     }
 }

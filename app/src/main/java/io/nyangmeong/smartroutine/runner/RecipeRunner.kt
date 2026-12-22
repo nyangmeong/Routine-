@@ -8,6 +8,11 @@ import io.nyangmeong.smartroutine.ai.AiSettings
 import io.nyangmeong.smartroutine.ai.Improvement
 import io.nyangmeong.smartroutine.ai.RecipeImprover
 import io.nyangmeong.smartroutine.recipe.Recipe
+import org.json.JSONObject
+import org.json.JSONArray
+import io.nyangmeong.smartroutine.recipe.RecipeRepository
+import io.nyangmeong.smartroutine.recipe.StateGraphStore
+import io.nyangmeong.smartroutine.recipe.PathStore
 import io.nyangmeong.smartroutine.recipe.ScreenHint
 import io.nyangmeong.smartroutine.recipe.Selector
 import io.nyangmeong.smartroutine.recipe.Step
@@ -66,7 +71,7 @@ fun interface StepRecovery {
  * - 폰을 쓰는 중에 돌 수 있으므로 언제든 멈추거나 쉴 수 있다: 화면 팝업(‖ 일시정지 · ✕ 중지), 알림의 [중단],
  *   smartroutine://stop · pause · resume,
  *   그리고 사용자가 다른 앱으로 넘어가면 자동 중단 ([LEAVE_GRACE_MS] 이상 다른 앱이 앞에 있으면)
- * - 갇힘 방지: 전체 제한 시간(레시피 maxRunSec, 없으면 앱 설정, 일시정지 제외), 일시정지 최대 [MAX_PAUSE_MS],
+ * - 갇힘 방지: 같은 화면 맴돎 감지, 녹화 때와 다른 화면이면 일찍 복구로, 일시정지 최대 [MAX_PAUSE_MS],
  *   AI 복구는 한 실행에 [MAX_RECOVERIES]번까지 (AI 복구 안에도 시간 제한과 맴돎 감지가 있음)
  */
 object RecipeRunner {
@@ -98,14 +103,10 @@ object RecipeRunner {
     @Volatile
     private var stopReason: String? = null
 
-    /** 갇힘 방지로 멈춘 경우 그 이유. 중단이 아니라 실패로 처리한다 */
-    @Volatile
-    private var failReason: String? = null
-
     @Volatile
     private var currentService: RoutineAccessibilityService? = null
 
-    /** 일시정지 중이면 단계 진행, 제한 시간, 경과 시간, "다른 앱으로 전환" 자동 중단이 모두 멈춘다 */
+    /** 일시정지 중이면 단계 진행, 경과 시간, "다른 앱으로 전환" 자동 중단이 모두 멈춘다 */
     @Volatile
     var paused = false
         private set
@@ -152,7 +153,6 @@ object RecipeRunner {
         }
         SrLog.i(TAG, "start: '${recipe.id}' (${recipe.steps.size}단계), source=$source")
         stopReason = null
-        failReason = null
         paused = false
         currentService = service
         job = service.scope.launch {
@@ -164,12 +164,11 @@ object RecipeRunner {
                         onStop = { stop("화면 팝업 ✕") },
                     )
                 }
-                val limitSec = recipe.maxRunSec ?: AppSettings.load(service).maxRunSec
-                val watchdog = launch { watchdog(recipe.id, limitSec) }
+                val pauseWatch = launch { watchPause(recipe.id) }
                 try {
                     Execution(service, recipe, source).run()
                 } finally {
-                    watchdog.cancel()
+                    pauseWatch.cancel()
                 }
             } finally {
                 paused = false
@@ -185,12 +184,8 @@ object RecipeRunner {
         return true
     }
 
-    /**
-     * 갇힘 방지 감시. 1초마다 실행 시간(일시정지 제외)과 일시정지 시간을 센다.
-     * 단계 안에서 확인하는 방식과 달리 AI 생성이 멈추거나 대기가 끝나지 않아도 멈출 수 있다.
-     */
-    private suspend fun watchdog(id: String, limitSec: Int) {
-        var active = 0L
+    /** 일시정지가 [MAX_PAUSE_MS] 넘게 계속되면 중단한다 (일시정지한 채 잊어버린 경우) */
+    private suspend fun watchPause(id: String) {
         var pausedFor = 0L
         while (true) {
             delay(1_000)
@@ -204,13 +199,6 @@ object RecipeRunner {
                 continue
             }
             pausedFor = 0
-            active += 1_000
-            if (active > limitSec * 1_000L) {
-                SrLog.w(TAG, "[$id] 제한 시간 ${limitSec}초 초과")
-                failReason = "제한 시간 ${limitSec}초를 넘김. 화면에 갇혔거나 대기가 끝나지 않음 (레시피 설정에서 늘릴 수 있음)"
-                stop("제한 시간 초과")
-                return
-            }
         }
     }
 
@@ -251,6 +239,9 @@ object RecipeRunner {
         /** 이번 실행에서 본 화면들과 바뀐 순서 (루프 찾기, 실행 로그) */
         val screens = ScreenTracker()
 
+        /** 맨 위 단계마다 누르기 직전 화면 (AI 없이 찾은 누르기만). 성공하면 저장하고 경로 줄이기에 쓴다 */
+        val stepScreens = arrayOfNulls<ScreenHint>(recipe.steps.size)
+
         /** 일시정지로 쉰 시간 합계 (경과 시간에서 뺀다) */
         var pausedTotal = 0L
         val timeFmt = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
@@ -276,14 +267,11 @@ object RecipeRunner {
                 success = true
                 message = "완료 (${recipe.steps.size}단계, ${elapsedSec()}초" + (if (recoveries > 0) ", AI 복구 ${recoveries}회" else "") + ")"
                 saveImprovements()
+                recordGraph()
             } catch (e: CancellationException) {
-                val fail = failReason
-                message = if (fail != null) fail else "중단됨: " + (stopReason ?: "접근성 서비스가 꺼졌을 수 있음")
+                message = "중단됨: " + (stopReason ?: "접근성 서비스가 꺼졌을 수 있음")
                 note(message)
-                withContext(NonCancellable) {
-                    if (fail != null) note("── 실패 시점 화면 ──\n" + ScreenReader.snapshot(service).toDumpText())
-                    finish(if (fail != null) Outcome.FAILED else Outcome.STOPPED, message)
-                }
+                withContext(NonCancellable) { finish(Outcome.STOPPED, message) }
                 throw e
             } catch (e: Interrupted) {
                 message = "중단됨: ${e.message}"
@@ -314,6 +302,7 @@ object RecipeRunner {
             val base = "${ts}_${recipe.id}"
             val png = captureScreenshot()?.let { RunStorage.savePng(ctx, "runs", "$base.png", it) }
             val txt = RunStorage.saveText(ctx, "runs", "$base.txt", log.toString())
+            RunStorage.pruneRuns(ctx)
             val files = listOfNotNull(txt?.name, png?.name).joinToString(", ")
             RunStorage.saveLast(ctx, RunStorage.LastResult(recipe.id, success, message, System.currentTimeMillis(), files))
             val settings = AppSettings.load(ctx)
@@ -358,6 +347,56 @@ object RecipeRunner {
             )
         }
 
+        /**
+         * 성공한 실행을 레시피의 상태 머신에 더한다 (화면 A에서 X를 누르니 화면 B).
+         * 레시피는 바꾸지 않는다: 편집 화면의 [경로 최적화]에서 사용자가 확인하고 적용한다
+         */
+        private fun recordGraph() {
+            val ctx = service.applicationContext
+            val hints = stepScreens.toList()
+            PathStore.save(ctx, recipe.id, recipe.steps, hints)
+            runCatching {
+                val src = RecipeRepository.source(ctx, recipe.id) ?: error("레시피 원본을 찾지 못함")
+                val arr = JSONObject(src.json).getJSONArray("steps")
+                check(arr.length() == recipe.steps.size) { "실행 중에 레시피 단계 수가 바뀜" }
+                // 간선에 붙일 단계 JSON: 이번에 본 화면을 screen으로 (최적화로 끼워 넣을 때 녹화 때 화면 역할)
+                val payload = (0 until arr.length()).map { k ->
+                    hints[k]?.let { h -> JSONObject(arr.getJSONObject(k).toString()).put("screen", h.toJson()) }
+                }
+                val g = StateGraphStore.load(ctx, recipe.id)
+                val added = g.record(recipe.steps, hints, payload, System.currentTimeMillis())
+                StateGraphStore.save(ctx, recipe.id, g)
+                val opt = g.optimize(recipe.steps, hints)
+                note("상태 머신: 이동 ${added}개 더함 (화면 ${g.nodes.size}개, 이동 ${g.edges.size}개)" +
+                    if (opt.changes.isNotEmpty()) " → 경로 최적화로 ${opt.removed}단계 줄일 수 있음 (편집 화면)" else "")
+            }.onFailure {
+                SrLog.e(TAG, "[${recipe.id}] 상태 머신 저장 실패", it)
+                note("상태 머신 저장 실패: ${it.message}")
+            }
+        }
+
+        /** [pkg] 앱이 앞으로 올 때까지 기다린다 (앱 실행·링크 열기 뒤) */
+        private suspend fun awaitForeground(pkg: String, timeoutMs: Long, label: String) {
+            var deadline = System.currentTimeMillis() + timeoutMs
+            while (true) {
+                deadline += waitIfPaused()
+                val snap = ScreenReader.snapshot(service)
+                val fg = snap.foregroundPackage
+                if (fg == pkg) {
+                    track(snap)
+                    break
+                }
+                if (System.currentTimeMillis() > deadline) {
+                    throw StepFailed("$label: ${timeoutMs}ms 안에 앱이 앞으로 오지 않음 (현재 화면: $fg)")
+                }
+                delay(POLL_MS)
+            }
+            note("앱이 화면에 올라옴")
+            expectedPackage = pkg
+            awaySince = 0L
+            delay(500) // 첫 화면 그리기 여유
+        }
+
         private suspend fun executeAll(steps: List<Step>, prefix: String, path: List<Int>) {
             steps.forEachIndexed { i, step ->
                 waitIfPaused()
@@ -398,24 +437,12 @@ object RecipeRunner {
 
                 is Step.Launch -> {
                     service.launchApp(step.packageName, step.fresh).onFailure { throw StepFailed("${step.label} 실패: ${it.message}") }
-                    var deadline = System.currentTimeMillis() + step.timeoutMs
-                    while (true) {
-                        deadline += waitIfPaused()
-                        val snap = ScreenReader.snapshot(service)
-                        val fg = snap.foregroundPackage
-                        if (fg == step.packageName) {
-                            track(snap)
-                            break
-                        }
-                        if (System.currentTimeMillis() > deadline) {
-                            throw StepFailed("${step.label}: ${step.timeoutMs}ms 안에 앱이 앞으로 오지 않음 (현재 화면: $fg)")
-                        }
-                        delay(POLL_MS)
-                    }
-                    note("앱이 화면에 올라옴")
-                    expectedPackage = step.packageName
-                    awaySince = 0L
-                    delay(500) // 첫 화면 그리기 여유
+                    awaitForeground(step.packageName, step.timeoutMs, step.label)
+                }
+
+                is Step.Open -> {
+                    val pkg = service.openUrl(step.url, step.packageName).getOrElse { throw StepFailed("${step.label} 실패: ${it.message}") }
+                    awaitForeground(pkg, step.timeoutMs, step.label)
                 }
 
                 is Step.Tap -> {
@@ -435,10 +462,11 @@ object RecipeRunner {
                         throw StepFailed("${step.label}: $why" + (r?.let { " — ${it.message}" } ?: ""))
                     }
                     note("찾음: ${found.toLine()}")
+                    val now = screens.current?.print
                     step.screen?.let { h ->
-                        val now = screens.current?.print
                         if (now != null && !now.matches(h)) note("참고: 녹화 때 화면(${h.name})과 다름, 지금 ${now.name}")
                     }
+                    if (path.size == 1 && now != null) stepScreens[path[0]] = now.hint()
                     if (!service.tap(found)) throw StepFailed("${step.label}: 누르기 실패")
                     confirmPending()
                     delay(step.settleMs)

@@ -23,6 +23,11 @@ object RunStorage {
 
     data class LastResult(val recipeId: String, val success: Boolean, val message: String, val at: Long, val files: String)
 
+    /** 실행 기록(runs/) 보관: 이 날수가 지나거나, 이 개수(같은 시각에 생긴 파일 묶음)를 넘으면 오래된 것부터 지운다 */
+    const val RUNS_KEEP_DAYS = 30
+    const val RUNS_MAX = 200
+    private val TS = Regex("""^(\d{8}_\d{6})_""")
+
     fun timestamp(): String = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
 
     private fun dir(context: Context, name: String): File? {
@@ -90,5 +95,33 @@ object RunStorage {
             SrLog.e(TAG, "마지막 실행 결과 파싱 실패: $raw", e)
             null
         }
+    }
+
+    /** runs/ 정리 ([RUNS_KEEP_DAYS]일·[RUNS_MAX]개). 지운 파일 수 */
+    fun pruneRuns(context: Context, now: Long = System.currentTimeMillis()): Int {
+        val d = context.getExternalFilesDir(null)?.let { File(it, "runs") } ?: return 0
+        return pruneRuns(d, now)
+    }
+
+    /**
+     * [dir]의 기록을 시각 접두사(yyyyMMdd_HHmmss_)로 묶어 새것부터 [RUNS_MAX]묶음, [RUNS_KEEP_DAYS]일까지 남긴다.
+     * 한 실행의 .txt·.png·_step.png는 같은 시각이라 함께 남거나 함께 지워진다. 이름 형식이 다른 파일은 건드리지 않는다
+     */
+    fun pruneRuns(dir: File, now: Long): Int {
+        val fmt = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US)
+        val groups = dir.listFiles { f -> f.isFile }.orEmpty()
+            .mapNotNull { f -> TS.find(f.name)?.let { it.groupValues[1] to f } }
+            .groupBy({ it.first }, { it.second })
+            .toSortedMap(compareByDescending { it })
+        val maxAge = RUNS_KEEP_DAYS * 24L * 3600 * 1000
+        var removed = 0
+        groups.entries.forEachIndexed { i, (ts, files) ->
+            val at = runCatching { fmt.parse(ts)!!.time }.getOrElse { files.maxOf { it.lastModified() } }
+            if (i >= RUNS_MAX || now - at > maxAge) files.forEach { f ->
+                if (f.delete()) removed++ else SrLog.w(TAG, "기록 정리: 지우지 못함 ${f.name}")
+            }
+        }
+        if (removed > 0) SrLog.i(TAG, "기록 정리: ${removed}개 지움 (${RUNS_KEEP_DAYS}일·${RUNS_MAX}개 초과)")
+        return removed
     }
 }

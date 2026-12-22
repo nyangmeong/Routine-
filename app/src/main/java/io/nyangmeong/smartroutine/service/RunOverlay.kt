@@ -254,6 +254,82 @@ class RunOverlay(private val service: AccessibilityService) {
         return root
     }
 
+    // ── 녹화 중 질문 카드 ──
+
+    private var askView: View? = null
+
+    /**
+     * 화면 아래쪽에 질문 카드를 띄운다 (녹화 팝업과 따로). 항목 하나를 누르면 [onPick](항목),
+     * 맨 아래 [noneLabel]을 누르면 [onPick](null). 새 질문이 오면 이전 것은 null로 닫힌다.
+     */
+    fun ask(question: String, options: List<String>, noneLabel: String, onPick: (String?) -> Unit) = main.post {
+        closeAsk()
+        try {
+            val ctx = service
+            var done = false
+            val pick = { v: String? ->
+                if (!done) {
+                    done = true
+                    closeAsk()
+                    onPick(v)
+                }
+            }
+            val root = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(16), dp(12), dp(16), dp(8))
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(16).toFloat()
+                    setColor(Color.argb(235, 30, 30, 30))
+                }
+                elevation = dp(6).toFloat()
+            }
+            root.addView(TextView(ctx).apply {
+                text = question
+                setTextColor(Color.WHITE)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+                setPadding(0, 0, 0, dp(6))
+            })
+            fun row(label: String, dim: Boolean, onClick: () -> Unit) = TextView(ctx).apply {
+                text = label
+                setTextColor(if (dim) Color.LTGRAY else Color.WHITE)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+                setPadding(dp(8), dp(10), dp(8), dp(10))
+                maxLines = 2
+                setOnClickListener { onClick() }
+            }
+            options.forEach { o -> root.addView(row("· $o", false) { pick(o) }) }
+            root.addView(row(noneLabel, true) { pick(null) })
+            val lp = WindowManager.LayoutParams(
+                (service.resources.displayMetrics.widthPixels * 0.9f).toInt(),
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT,
+            ).apply {
+                gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                y = dp(170) // 녹화 팝업 위
+            }
+            wm().addView(root, lp)
+            askView = root
+            askCancel = { pick(null) }
+            SrLog.d(TAG, "질문 표시: $question (${options.size}개)")
+        } catch (e: Exception) {
+            SrLog.e(TAG, "질문 표시 실패", e)
+            onPick(null)
+        }
+    }
+
+    private var askCancel: (() -> Unit)? = null
+
+    /** 열려 있는 질문을 "고르지 않음"으로 닫는다 (녹화 저장·취소 때) */
+    fun dismissAsk() = main.post { askCancel?.invoke() }
+
+    private fun closeAsk() {
+        askCancel = null
+        askView?.let { v -> runCatching { wm().removeView(v) }.onFailure { SrLog.w(TAG, "질문 제거 실패: $it") } }
+        askView = null
+    }
+
     private fun icon(kind: Icon.Kind) = Icon(kind, dp(2).toFloat() + 0.5f)
 
     private fun button(kind: Icon.Kind, desc: String, onClick: () -> Unit) = ImageView(service).apply {

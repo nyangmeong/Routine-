@@ -72,6 +72,14 @@
             android:exported="false" />
 
         <activity
+            android:name=".ui.TrashActivity"
+            android:exported="false" />
+
+        <activity
+            android:name=".ui.LogActivity"
+            android:exported="false" />
+
+        <activity
             android:name=".entry.RunRecipeActivity"
             android:excludeFromRecents="true"
             android:exported="true"

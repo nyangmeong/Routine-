@@ -3,6 +3,7 @@ package io.nyangmeong.smartroutine.recorder
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Rect
+import android.os.SystemClock
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import io.nyangmeong.smartroutine.SrLog
@@ -33,6 +34,8 @@ import java.util.Locale
  * - 앱이 앞으로 오면 → launch 단계
  * - 무언가를 누르면(TYPE_VIEW_CLICKED) → 누른 요소의 글자/설명/id로 tap 단계. 누르기 전에 스크롤했으면 scroll=true
  * - 마지막으로 누른 뒤 새로 나타난 글자(잠깐 뜨는 완료 팝업 등) → 맨 끝 verify(recentMs) 후보
+ * - 누르기 기록 없이 화면이 바뀌면 무엇을 눌렀는지 화면 아래 카드로 묻는다. YouTube는 ⋮ 메뉴 항목과 ← 버튼이
+ *   클릭 이벤트를 보내지 않는다. 후보는 바뀌기 전 화면에서 사라진 버튼들
  *
  * 한 번 녹화로는 알 수 없는 것(가끔만 나오는 동의 화면, 업데이트 안내)은 ifSeen으로 손으로 넣거나 AI 복구로 보완한다.
  * 글자도 id도 없는 요소(게임 화면 등)는 className만 남기고 "_note"로 표시한다.
@@ -45,6 +48,9 @@ class RecipeRecorder(private val service: RoutineAccessibilityService) {
         /** 공백 없이 영문·숫자·_-. 로만 되어 있고 _나 숫자가 섞인 글자 (예: Main_04, img-2, btn_ok.png) */
         val FILE_LIKE = Regex("(?=.*[_0-9])[A-Za-z0-9_.-]{3,40}")
         const val VERIFY_WINDOW_MS = 8_000L
+        /** 기록한 누르기·앱 열기 뒤 이 시간 안의 화면 변화는 그 누르기 결과(로딩 등)로 본다 */
+        const val QUIET_MS = 3_000L
+        const val ASKED_NOTE = "녹화 때 클릭 신호가 없어 직접 고른 항목"
     }
 
     private sealed class Rec {
@@ -64,6 +70,19 @@ class RecipeRecorder(private val service: RoutineAccessibilityService) {
     private var scrolledSinceTap = false
     private var lastSnapshot: ScreenSnapshot? = null
 
+    /** 최근 화면들과 다 읽은 시각(uptime). 누른 순간보다 먼저 읽은 것을 "누르기 직전 화면"으로 고른다 */
+    private class Timed(val snap: ScreenSnapshot, val doneAt: Long)
+    private val history = ArrayDeque<Timed>()
+    private var lastClickUptime = 0L
+    private var tapCount = 0
+
+    /** 클릭 기록 없이 바뀐 화면을 찾기 위한 앞 화면, 마지막 기록 시각(벽시계) */
+    private var prevSnap: ScreenSnapshot? = null
+    private var lastRecordAt = 0L
+    private var asking = false
+    /** 팝업이 처음 보였을 때의 누르기 수. 닫힐 때 그대로면 팝업 안 누르기가 기록 안 된 것 */
+    private var tapsAtPopup = -1
+
     /** 녹화 중 화면에서 본 글자 → 처음 본 시각 */
     private val firstSeen = HashMap<String, Long>()
     private var pollJob: Job? = null
@@ -80,6 +99,13 @@ class RecipeRecorder(private val service: RoutineAccessibilityService) {
             lastTapAt = 0L
             scrolledSinceTap = false
             lastSnapshot = null
+            history.clear()
+            lastClickUptime = 0L
+            tapCount = 0
+            prevSnap = null
+            lastRecordAt = 0L
+            asking = false
+            tapsAtPopup = -1
             startedAt = System.currentTimeMillis()
             ignoredPackages = buildIgnoredPackages()
         }
@@ -91,7 +117,12 @@ class RecipeRecorder(private val service: RoutineAccessibilityService) {
                 val snap = ScreenReader.snapshot(service)
                 val now = System.currentTimeMillis()
                 synchronized(lock) {
-                    if (snap.foregroundPackage !in ignoredPackages) lastSnapshot = snap
+                    if (snap.foregroundPackage !in ignoredPackages) {
+                        lastSnapshot = snap
+                        history.addLast(Timed(snap, SystemClock.uptimeMillis()))
+                        while (history.size > 8) history.removeFirst()
+                    }
+                    watchUnrecorded(snap)
                     for (e in snap.elements) {
                         if (e.text.isNotBlank()) firstSeen.putIfAbsent(e.text.trim(), now)
                         if (e.desc.isNotBlank()) firstSeen.putIfAbsent(e.desc.trim(), now)
@@ -138,6 +169,7 @@ class RecipeRecorder(private val service: RoutineAccessibilityService) {
     }
 
     private fun stopInternal() {
+        service.overlay.dismissAsk()
         active = false
         pollJob?.cancel()
         pollJob = null
@@ -174,6 +206,7 @@ class RecipeRecorder(private val service: RoutineAccessibilityService) {
     private fun onAppShown(pkg: String) = synchronized(lock) {
         if (pkg == currentPkg) return@synchronized
         currentPkg = pkg
+        lastRecordAt = System.currentTimeMillis()
         steps += Rec.Launch(pkg)
         scrolledSinceTap = false
         SrLog.i(TAG, "기록: launch $pkg")
@@ -185,8 +218,14 @@ class RecipeRecorder(private val service: RoutineAccessibilityService) {
         val (selector, note, desc) = selectorFor(node, event)
         val target = selector.toJson()
         synchronized(lock) {
-            // 같은 화면에서 누른 요소가 여러 개 매치되면 몇 번째인지 적는다 (누르기 직전 화면 기준)
-            val snap = lastSnapshot
+            // 누르기 직전 화면: 누른 시각보다 먼저 다 읽은 것 중 마지막. 0.4초마다 읽으므로 그냥 마지막 것을 쓰면
+            // 누른 뒤 화면(탭이 이미 바뀜)이 섞일 수 있다. 앞 누르기 뒤로 읽은 게 없으면(너무 빨리 누름) 모름
+            val clickAt = event.eventTime
+            val snap = history.lastOrNull { it.doneAt <= clickAt && it.doneAt > lastClickUptime }?.snap
+            if (snap == null) SrLog.d(TAG, "누르기 직전 화면 없음 (앞 누르기 뒤 ${clickAt - lastClickUptime}ms 만에 누름)")
+            lastClickUptime = clickAt
+            lastRecordAt = System.currentTimeMillis()
+            tapCount++
             if (node != null && snap != null && selector.className == null) {
                 val r = Rect().also { node.getBoundsInScreen(it) }
                 val matches = snap.findAll(selector)
@@ -220,15 +259,93 @@ class RecipeRecorder(private val service: RoutineAccessibilityService) {
         return Triple(Selector(className = cls.ifEmpty { "View" }), "글자/id 없는 요소 ($cls). 다시 찾기 어려움 → AI 복구 필요", cls)
     }
 
+    /**
+     * 글자 없는 카드의 이름: 안쪽 글자 중 숫자 없는 첫 글자, 없으면 첫 글자.
+     * 숫자가 든 글자("동영상 553개", "3:34", "조회수 18,564회")는 날마다 바뀌어 다시 찾기 어렵다
+     */
     private fun firstLabel(node: AccessibilityNodeInfo, depth: Int): String? {
-        if (depth > 4) return null
+        val all = mutableListOf<String>()
+        collectLabels(node, depth, all)
+        SrLog.d(TAG, "카드 안 글자: $all")
+        return all.firstOrNull { t -> t.none(Char::isDigit) } ?: all.firstOrNull()
+    }
+
+    private fun collectLabels(node: AccessibilityNodeInfo, depth: Int, out: MutableList<String>) {
+        if (depth > 4 || out.size >= 12) return
         for (i in 0 until node.childCount) {
             val c = node.getChild(i) ?: continue
+            if (c.isClickable) continue // 카드 안의 다른 버튼(⋮ '작업 메뉴' 등)은 이 카드의 이름이 아니다
             val t = c.text?.toString()?.trim().orEmpty().ifEmpty { c.contentDescription?.toString()?.trim().orEmpty() }
-            if (t.isNotEmpty()) return t
-            firstLabel(c, depth + 1)?.let { return it }
+            if (t.isNotEmpty()) out += t
+            collectLabels(c, depth + 1, out)
         }
-        return null
+    }
+
+    // ── 클릭 기록 없이 바뀐 화면 ──
+
+    /**
+     * 0.4초마다 부른다 (lock 안). 같은 앱 안에서 화면이 바뀌었는데 3초 안에 기록한 누르기·앱 열기가 없으면
+     * 앱이 클릭 신호를 안 보낸 누르기로 보고 묻는다. 화면이 저절로 바뀐 경우(광고, 로딩)는 사용자가 "안 누름"을 고른다
+     */
+    private fun watchUnrecorded(snap: ScreenSnapshot) {
+        val pkg = snap.foregroundPackage
+        val prev = prevSnap
+        if (pkg == null || pkg != currentPkg) {
+            prevSnap = null
+            return
+        }
+        prevSnap = snap
+        if (snap.popup && tapsAtPopup < 0) tapsAtPopup = tapCount
+        if (prev == null || prev.foregroundPackage != pkg || asking) return
+        // 팝업이 닫힘: 안에서 누른 게 기록되지 않았으면 시간과 상관없이 묻는다 (⋮ 누르고 금방 항목을 누르는 경우)
+        val popupClosed = prev.popup && !snap.popup
+        val popupUnrecorded = popupClosed && tapsAtPopup == tapCount
+        if (popupClosed) tapsAtPopup = -1
+        if (popupClosed && !popupUnrecorded) return
+        if (!popupUnrecorded && System.currentTimeMillis() - lastRecordAt < QUIET_MS) return
+        val before = ScreenPrint.of(prev)
+        val after = ScreenPrint.of(snap)
+        // 구조(액티비티·제목·탭·팝업)가 바뀐 것만. 내용만 바뀐 것은 스크롤·로딩일 수 있다
+        val changed = prev.popup != snap.popup || !before.hint().sameScreen(after.hint())
+        if (!changed) return
+        val items = vanishedButtons(prev, snap)
+        SrLog.i(TAG, "누르기 기록 없이 화면이 바뀜: ${before.name} → ${after.name}, 후보 $items")
+        if (items.isEmpty()) return
+        val at = steps.size
+        val screen = before.hint()
+        asking = true
+        val q = "방금 무엇을 눌렀나요?\n(이 앱은 누른 것을 알려 주지 않아요: ${before.name} → ${after.name})"
+        service.overlay.ask(q, items, "아무것도 안 누름 (저절로 바뀜)") { picked ->
+            synchronized(lock) {
+                asking = false
+                if (picked == null || !active) {
+                    SrLog.i(TAG, "질문: 고르지 않음")
+                    return@synchronized
+                }
+                val target = Selector(textAny = listOf(picked)).toJson()
+                steps.add(at.coerceAtMost(steps.size), Rec.Tap(target, false, ASKED_NOTE, "'$picked'", screen.toJson()))
+                tapCount++
+                lastRecordAt = System.currentTimeMillis()
+                SrLog.i(TAG, "기록(직접 고름): tap $target 화면=${screen.name}")
+            }
+        }
+    }
+
+    /**
+     * 바뀌기 전 화면(활성 창)에 있다가 사라진, 이름 있는 버튼들. 팝업 메뉴면 메뉴 항목들, 화면 이동이면 ← 같은 버튼.
+     * 위쪽부터, 8개까지
+     */
+    private fun vanishedButtons(before: ScreenSnapshot, after: ScreenSnapshot): List<String> {
+        val win = before.elements.firstOrNull()?.node?.windowId ?: return emptyList()
+        val els = before.elements.filter { it.node.windowId == win }
+        val now = after.elements.flatMap { listOf(it.text.trim(), it.desc.trim()) }.toSet()
+        return els.filter { it.clickable }.mapNotNull { e ->
+            val name = e.text.trim().ifEmpty { e.desc.trim() }.ifEmpty {
+                els.firstOrNull { o -> o !== e && e.bounds.contains(o.bounds) && (o.text.isNotBlank() || o.desc.isNotBlank()) }
+                    ?.let { o -> o.text.trim().ifEmpty { o.desc.trim() } }.orEmpty()
+            }
+            name.takeIf { it.isNotEmpty() && it !in now }?.let { e.bounds.top to it }
+        }.sortedBy { it.first }.map { it.second }.distinct().take(8)
     }
 
     /** 녹화 결과 → 레시피 JSON. 단계가 없으면 null */
@@ -263,7 +380,9 @@ class RecipeRecorder(private val service: RoutineAccessibilityService) {
             }
             first = false
         }
-        val verify = verifyCandidate()
+        // 직접 고른 누르기로 끝났으면 언제 눌렀는지 정확히 모르므로 확인 글자를 고르지 않는다 (메뉴 항목이 잡힌 적 있음)
+        val endsWithAsked = (cleaned.lastOrNull() as? Rec.Tap)?.note == ASKED_NOTE
+        val verify = if (endsWithAsked) null else verifyCandidate()
         if (verify != null) {
             arr.put(JSONObject().apply {
                 put("action", "verify")

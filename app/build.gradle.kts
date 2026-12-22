@@ -5,6 +5,8 @@ plugins {
 
 android {
     namespace = "io.nyangmeong.smartroutine"
+    // 단위 테스트에서 android.util.Log(SrLog)가 예외 대신 기본값을 돌려주게
+    testOptions { unitTests.isReturnDefaultValues = true }
     compileSdk {
         version = release(37)
     }
@@ -41,6 +43,8 @@ dependencies {
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.compose.material3)
+    // 기본 머티리얼 아이콘 (뒤로·재생·더보기·설정 등). 확장판은 크므로 안 씀
+    implementation(libs.androidx.compose.material.icons.core)
     implementation(libs.androidx.compose.ui)
     implementation(libs.androidx.compose.ui.graphics)
     implementation(libs.androidx.compose.ui.tooling.preview)

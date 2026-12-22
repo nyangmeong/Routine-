@@ -1,5 +1,32 @@
 package io.nyangmeong.smartroutine.ui
 
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.List
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.foundation.layout.Box
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
+import androidx.compose.material3.FilledTonalIconButton
 import android.Manifest
 import android.content.ActivityNotFoundException
 import android.content.Intent
@@ -8,13 +35,22 @@ import android.os.Bundle
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.TextButton
-import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.ui.text.input.KeyboardType
 import io.nyangmeong.smartroutine.recipe.AiMode
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -92,12 +128,21 @@ class MainActivity : ComponentActivity() {
 
     private var devToolsOpen by mutableStateOf(false)
 
+    /** 아래 탭: 0 레시피, 1 녹화, 2 설정 */
+    private var tab by mutableIntStateOf(0)
+
+    /** 레시피 고르기 모드: null이면 평소, 아니면 고른 id들 */
+    private var selection by mutableStateOf<Set<String>?>(null)
+    private var confirmBulkDelete by mutableStateOf(false)
+    /** 레시피 검색어 (null = 검색 닫힘) */
+    private var query by mutableStateOf<String?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Notifier.ensureChannels(this)
         setContent {
-            MaterialTheme {
-                Surface(Modifier.fillMaxSize()) { Screen(state) }
+            AppTheme {
+                Screen(state)
             }
         }
     }
@@ -108,6 +153,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun refresh() {
+        RecipeRepository.pruneBackups(this)
         val loaded = RecipeRepository.loadAll(this)
         ShortcutPublisher.publish(this, loaded.recipes)
         state = UiState(
@@ -144,6 +190,27 @@ class MainActivity : ComponentActivity() {
             !RecipeRunner.start(service, r, source = "main") -> toast("이미 다른 레시피가 실행 중입니다.")
             else -> toast("${r.name} 실행")
         }
+    }
+
+    private fun deleteRecipes(ids: Set<String>) {
+        if (RecipeRunner.isRunning) {
+            toast("레시피가 실행 중입니다. 끝난 뒤 지워 주세요.")
+            return
+        }
+        val failed = mutableListOf<String>()
+        for (id in ids) {
+            try {
+                RecipeRepository.delete(this, id)
+            } catch (e: Exception) {
+                SrLog.e(TAG, "일괄 삭제 실패: $id", e)
+                failed += "$id (${e.message})"
+            }
+        }
+        SrLog.i(TAG, "일괄 삭제: ${ids.size - failed.size}/${ids.size}개, 실패 $failed")
+        selection = null
+        refresh()
+        if (failed.isEmpty()) toast("${ids.size}개 삭제했습니다 (휴지통에서 ${RecipeRepository.BACKUP_KEEP_DAYS}일 안에 되살릴 수 있음)")
+        else Toast.makeText(this, "삭제 실패 ${failed.size}개:\n${failed.joinToString("\n")}", Toast.LENGTH_LONG).show()
     }
 
     private fun startRecording() {
@@ -226,113 +293,265 @@ class MainActivity : ComponentActivity() {
 
     @Composable
     private fun Screen(s: UiState) {
+        BackHandler(enabled = selection != null) { selection = null }
+        BackHandler(enabled = selection == null && query != null) { query = null }
         val notifLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
             SrLog.i(TAG, "알림 권한 결과: $granted")
             if (!granted) toast("알림이 꺼져 있으면 실행 결과를 알려줄 수 없습니다.")
             refresh()
         }
-        Column(
-            Modifier
-                .fillMaxSize()
-                .safeDrawingPadding()
-                .verticalScroll(rememberScrollState())
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Text("SmartRoutine", style = MaterialTheme.typography.headlineMedium)
-
-            Card(Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("준비 상태", style = MaterialTheme.typography.titleMedium)
-                    StatusRow(
-                        ok = s.a11yConnected && s.a11yCanRead,
-                        label = when {
-                            s.a11yConnected && !s.a11yCanRead -> "연결됐지만 화면 읽기 권한 없음 (capabilities=${s.a11yCaps})"
-                            s.a11yConnected -> "접근성 서비스 연결됨"
-                            s.a11yInSettings -> "접근성 켜짐, 연결 안 됨 (껐다 켜 보세요)"
-                            else -> "접근성 서비스 꺼짐"
-                        },
-                        action = if (s.a11yConnected) null else ("설정 열기" to { openAccessibilitySettings() }),
-                    )
-                    StatusRow(
-                        ok = s.notifGranted,
-                        label = if (s.notifGranted) "알림 허용됨" else "알림 꺼짐 (결과 알림 불가)",
-                        action = if (s.notifGranted) null else ("허용" to { notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) }),
-                    )
-                }
-            }
-
-            Card(Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("레시피", style = MaterialTheme.typography.titleMedium)
-                    if (s.recipes.isEmpty()) Text("레시피가 없습니다.")
-                    else Hint("이름을 누르면 편집 (이름·단계·알림·AI 방식·삭제)")
-                    s.recipes.forEach { r ->
-                        Row(
-                            Modifier.clickable { startActivity(RecipeActivity.intent(this@MainActivity, r.id)) },
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Column(Modifier.weight(1f)) {
-                                Text(r.name)
-                                Text(
-                                    "${r.id} · ${r.steps.size}단계",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = Color.Gray,
-                                )
-                            }
-                            Button(onClick = { runRecipe(r) }) { Text("실행") }
-                        }
-                    }
-                    s.errors.forEach { Text("⚠ $it", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
-                    if (s.hidden.isNotEmpty()) TextButton(onClick = { RecipeRepository.unhideAll(this@MainActivity); refresh() }) {
-                        Text("숨긴 내장 레시피 ${s.hidden.size}개 다시 보이기")
-                    }
-                }
-            }
-
-            Card(Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text("마지막 실행", style = MaterialTheme.typography.titleMedium)
-                    val last = s.last
-                    if (last == null) {
-                        Text("아직 실행 기록이 없습니다.")
-                    } else {
-                        val at = SimpleDateFormat("MM-dd HH:mm:ss", Locale.KOREA).format(Date(last.at))
-                        Text("${if (last.success) "✅" else "❌"} ${last.recipeId} · $at")
-                        Text(last.message, style = MaterialTheme.typography.bodySmall)
-                        if (last.files.isNotEmpty()) Text("파일: ${last.files}", style = MaterialTheme.typography.bodySmall, color = Color.Gray)
-                    }
-                }
-            }
-
-            s.ai?.let { AiCard(it, s.localModelReady) }
-
-            s.settings?.let { SettingsCard(it) }
-
-            Card(Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("레시피 만들기", style = MaterialTheme.typography.titleMedium)
-                    Button(onClick = { startRecording() }, modifier = Modifier.fillMaxWidth()) { Text("● 녹화로 레시피 만들기") }
+        if (confirmBulkDelete) {
+            val ids = selection.orEmpty()
+            val names = s.recipes.filter { it.id in ids }.map { it.name }
+            AlertDialog(
+                onDismissRequest = { confirmBulkDelete = false },
+                title = { Text("레시피 ${ids.size}개 삭제") },
+                text = {
                     Text(
-                        "누르면 홈으로 갑니다. 앱을 열고 평소처럼 누른 뒤, 화면 오른쪽 아래 팝업의 ✓로 저장합니다(✕ 취소). " +
-                            "가끔만 나오는 화면(동의, 업데이트)은 한 번 녹화로는 알 수 없어 나중에 보완해야 합니다.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = Color.Gray,
+                        names.joinToString("\n") { "· $it" } +
+                            "\n\n휴지통에 ${RecipeRepository.BACKUP_KEEP_DAYS}일 보관되어 되살릴 수 있습니다. 내장 레시피는 숨깁니다.",
                     )
+                },
+                confirmButton = {
+                    TextButton(onClick = { confirmBulkDelete = false; deleteRecipes(ids) }) {
+                        Text("삭제", color = MaterialTheme.colorScheme.error)
+                    }
+                },
+                dismissButton = { TextButton(onClick = { confirmBulkDelete = false }) { Text("취소") } },
+            )
+        }
+        val ready = s.a11yConnected && s.a11yCanRead && s.notifGranted
+        Scaffold(
+            bottomBar = {
+                NavigationBar {
+                    listOf(Icons.AutoMirrored.Filled.List to "레시피", Icons.Filled.Record to "녹화", Icons.Filled.Settings to "설정").forEachIndexed { i, (icon, label) ->
+                        NavigationBarItem(
+                            selected = tab == i,
+                            onClick = { tab = i; if (i != 0) selection = null },
+                            icon = {
+                                BadgedBox(badge = { if (i == 2 && !ready) Badge() }) { Icon(icon, contentDescription = null) }
+                            },
+                            label = { Text(label) },
+                        )
+                    }
+                }
+            },
+        ) { pad ->
+            Column(
+                Modifier
+                    .padding(pad)
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState())
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                when (tab) {
+                    0 -> RecipesTab(s, ready)
+                    1 -> RecordTab()
+                    else -> SettingsTab(s) { notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) }
                 }
             }
+        }
+    }
 
-            // 레시피를 손으로 쓰거나 문제를 조사할 때만 필요한 도구. 평소엔 접어 둔다
-            TextButton(onClick = { devToolsOpen = !devToolsOpen }) { Text(if (devToolsOpen) "▾ 개발자 도구" else "▸ 개발자 도구") }
-            if (devToolsOpen) Card(Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(onClick = { dump() }, modifier = Modifier.fillMaxWidth()) { Text("5초 뒤 화면 덤프") }
-                    Hint("5초 안에 다른 앱 화면으로 가면 그 화면의 요소 목록을 runs/에 저장합니다. JSON 레시피를 손으로 쓸 때 글자·id를 확인하는 용도.")
-                    OutlinedButton(onClick = { refresh(); toast("다시 읽었습니다") }, modifier = Modifier.fillMaxWidth()) { Text("레시피 폴더 다시 읽기") }
-                    Hint("PC에서 recipes/에 JSON을 넣은 뒤 앱을 다시 열지 않고 목록에 반영할 때.")
-                    Hint("데이터 폴더: ${s.dataDir}")
-                    Hint("recipes/ 에 JSON을 넣으면 같은 id의 내장 레시피를 덮어씁니다.")
+    @Composable
+    private fun RecipesTab(s: UiState, ready: Boolean) {
+        val sel = selection
+        if (!ready) Card(
+            Modifier.fillMaxWidth().clickable { tab = 2 },
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+        ) {
+            Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Filled.Warning, contentDescription = null, tint = MaterialTheme.colorScheme.error)
+                Text(
+                    if (!s.a11yConnected || !s.a11yCanRead) "접근성 서비스가 꺼져 있어 실행할 수 없습니다. 눌러서 설정 탭으로" else "알림이 꺼져 있어 결과를 알려줄 수 없습니다. 눌러서 설정 탭으로",
+                    Modifier.padding(start = 12.dp),
+                    color = MaterialTheme.colorScheme.onErrorContainer,
+                )
+            }
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                if (sel == null) "레시피" else "${sel.size}개 선택",
+                style = MaterialTheme.typography.titleLarge,
+                modifier = Modifier.weight(1f),
+            )
+            if (sel == null) {
+                IconButton(onClick = {
+                    query = if (query == null) "" else null
+                    SrLog.i(TAG, "레시피 검색 ${if (query != null) "열기" else "닫기"}")
+                }) {
+                    Icon(if (query == null) Icons.Filled.Search else Icons.Filled.Close, contentDescription = if (query == null) "검색" else "검색 닫기")
                 }
+                Box {
+                    var menu by remember { mutableStateOf(false) }
+                    IconButton(onClick = { menu = true }) { Icon(Icons.Filled.MoreVert, contentDescription = "옵션") }
+                    DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                        DropdownMenuItem(
+                            text = { Text("선택") },
+                            enabled = s.recipes.isNotEmpty(),
+                            onClick = { menu = false; selection = emptySet() },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("휴지통") },
+                            onClick = { menu = false; startActivity(TrashActivity.intent(this@MainActivity)) },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("로그") },
+                            onClick = { menu = false; startActivity(LogActivity.intent(this@MainActivity)) },
+                        )
+                    }
+                }
+            } else {
+                TextButton(onClick = {
+                    selection = if (sel.size == s.recipes.size) emptySet() else s.recipes.map { it.id }.toSet()
+                }) { Text(if (sel.size == s.recipes.size) "모두 해제" else "모두") }
+                TextButton(onClick = { selection = null }) { Text("취소") }
+            }
+        }
+        val q = query?.trim().orEmpty()
+        if (query != null) {
+            val focus = remember { FocusRequester() }
+            OutlinedTextField(
+                value = query.orEmpty(),
+                onValueChange = { query = it },
+                modifier = Modifier.fillMaxWidth().focusRequester(focus),
+                placeholder = { Text("이름으로 찾기") },
+                leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
+                singleLine = true,
+            )
+            LaunchedEffect(Unit) { focus.requestFocus() }
+        }
+        val shown = if (q.isEmpty()) s.recipes else s.recipes.filter { it.name.contains(q, ignoreCase = true) || it.id.contains(q, ignoreCase = true) }
+        if (s.recipes.isEmpty()) Text("레시피가 없습니다. 녹화 탭에서 만들어 보세요.")
+        else if (shown.isEmpty()) Hint("'$q'와(과) 맞는 레시피가 없습니다.")
+        else if (sel == null && q.isEmpty()) Hint("누르면 편집 · 꾹 눌러 끌면 순서 바꾸기")
+
+        // 끄는 동안의 순서 (손을 떼면 저장)
+        val order = remember(shown) { mutableStateListOf<Recipe>().apply { addAll(shown) } }
+        ReorderColumn(
+            items = order,
+            key = { it.id },
+            onMove = { from, to -> order.add(to, order.removeAt(from)) },
+            onDragEnd = {
+                if (order.map { it.id } != s.recipes.map { it.id }) {
+                    RecipeRepository.setOrder(this@MainActivity, order.map { it.id })
+                    refresh()
+                }
+            },
+            enabled = sel == null && q.isEmpty(), // 검색 중엔 일부만 보이므로 순서 바꾸기 끔
+            spacing = 8.dp,
+        ) { r, _, dragging, wasDragged ->
+            val picked = sel != null && r.id in sel
+            Card(
+                Modifier.fillMaxWidth(),
+                colors = when {
+                    dragging -> CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)
+                    picked -> CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)
+                    else -> CardDefaults.cardColors()
+                },
+            ) {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clickable {
+                            if (wasDragged()) return@clickable
+                            if (sel != null) selection = if (picked) sel - r.id else sel + r.id
+                            else startActivity(RecipeActivity.intent(this@MainActivity, r.id))
+                        }
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (sel != null) Checkbox(checked = picked, onCheckedChange = { selection = if (it) sel + r.id else sel - r.id })
+                    Column(Modifier.weight(1f)) {
+                        Text(r.name, style = MaterialTheme.typography.titleMedium)
+                        Text("${r.steps.size}단계 · ${r.id}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    if (sel == null) FilledTonalIconButton(onClick = { runRecipe(r) }) {
+                        Icon(Icons.Filled.PlayArrow, contentDescription = "실행")
+                    }
+                }
+            }
+        }
+        if (sel != null) Button(
+            onClick = { confirmBulkDelete = true },
+            enabled = sel.isNotEmpty(),
+            modifier = Modifier.fillMaxWidth(),
+            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+        ) { Text("선택한 ${sel.size}개 삭제") }
+        s.errors.forEach { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+
+        s.last?.let { last ->
+            HorizontalDivider()
+            Text("마지막 실행", style = MaterialTheme.typography.titleSmall)
+            val at = SimpleDateFormat("MM-dd HH:mm:ss", Locale.KOREA).format(Date(last.at))
+            val name = s.recipes.firstOrNull { it.id == last.recipeId }?.name ?: last.recipeId
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    if (last.success) Icons.Filled.CheckCircle else Icons.Filled.Warning,
+                    contentDescription = if (last.success) "성공" else "실패",
+                    tint = if (last.success) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
+                    modifier = Modifier.size(18.dp),
+                )
+                Text("$name · $at", Modifier.padding(start = 6.dp))
+            }
+            Text(last.message, style = MaterialTheme.typography.bodySmall)
+            if (last.files.isNotEmpty()) Hint("파일: ${last.files}")
+        }
+    }
+
+    @Composable
+    private fun RecordTab() {
+        Text("녹화로 레시피 만들기", style = MaterialTheme.typography.titleLarge)
+        IconTextButton(Icons.Filled.Record, "녹화 시작", onClick = { startRecording() }, modifier = Modifier.fillMaxWidth())
+        Hint(
+            "누르면 홈으로 갑니다. 앱을 열고 평소처럼 누른 뒤, 화면 오른쪽 아래 팝업의 ✓로 저장합니다(✕ 취소). " +
+                "기록되지 않은 누르기(메뉴 항목 등)가 있으면 화면 카드로 무엇을 눌렀는지 묻습니다.",
+        )
+        Hint("가끔만 나오는 화면(동의, 업데이트)은 한 번 녹화로는 알 수 없어, 레시피 편집에서 그 단계의 '건너뛰기'를 켜 두세요.")
+        Hint("이름 없는 카드(재생목록 등)는 편집 화면에서 앱 실행 단계에 링크를 넣는 편이 확실합니다.")
+    }
+
+    @Composable
+    private fun SettingsTab(s: UiState, askNotif: () -> Unit) {
+        Card(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("준비 상태", style = MaterialTheme.typography.titleMedium)
+                StatusRow(
+                    ok = s.a11yConnected && s.a11yCanRead,
+                    label = when {
+                        s.a11yConnected && !s.a11yCanRead -> "연결됐지만 화면 읽기 권한 없음 (capabilities=${s.a11yCaps})"
+                        s.a11yConnected -> "접근성 서비스 연결됨"
+                        s.a11yInSettings -> "접근성 켜짐, 연결 안 됨 (껐다 켜 보세요)"
+                        else -> "접근성 서비스 꺼짐"
+                    },
+                    action = if (s.a11yConnected) null else ("설정 열기" to { openAccessibilitySettings() }),
+                )
+                StatusRow(
+                    ok = s.notifGranted,
+                    label = if (s.notifGranted) "알림 허용됨" else "알림 꺼짐 (결과 알림 불가)",
+                    action = if (s.notifGranted) null else ("허용" to askNotif),
+                )
+            }
+        }
+
+        s.ai?.let { AiCard(it, s.localModelReady) }
+
+        s.settings?.let { SettingsCard(it) }
+
+        // 레시피를 손으로 쓰거나 문제를 조사할 때만 필요한 도구. 평소엔 접어 둔다
+        TextButton(onClick = { devToolsOpen = !devToolsOpen }) {
+            Icon(if (devToolsOpen) Icons.Filled.KeyboardArrowDown else Icons.Filled.KeyboardArrowRight, contentDescription = null)
+            Text("개발자 도구")
+        }
+        if (devToolsOpen) Card(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = { dump() }, modifier = Modifier.fillMaxWidth()) { Text("5초 뒤 화면 덤프") }
+                Hint("5초 안에 다른 앱 화면으로 가면 그 화면의 요소 목록을 runs/에 저장합니다. JSON 레시피를 손으로 쓸 때 글자·id를 확인하는 용도.")
+                OutlinedButton(onClick = { refresh(); toast("다시 읽었습니다") }, modifier = Modifier.fillMaxWidth()) { Text("레시피 폴더 다시 읽기") }
+                Hint("PC에서 recipes/에 JSON을 넣은 뒤 앱을 다시 열지 않고 목록에 반영할 때.")
+                Hint("데이터 폴더: ${s.dataDir}")
+                Hint("recipes/ 에 JSON을 넣으면 같은 id의 내장 레시피를 덮어씁니다.")
             }
         }
     }
@@ -352,7 +571,7 @@ class MainActivity : ComponentActivity() {
                 Text(
                     "레시피의 버튼을 못 찾으면 AI가 화면을 보고 대신 찾습니다. 성공한 실행에서 찾은 것은 레시피에 저장합니다 (고치기 전 파일은 recipes/backup/).",
                     style = MaterialTheme.typography.bodySmall,
-                    color = Color.Gray,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 SwitchRow("AI 복구 사용", null, enabled) { enabled = it }
                 Text("기본 방식", style = MaterialTheme.typography.titleSmall)
@@ -363,7 +582,7 @@ class MainActivity : ComponentActivity() {
                 Text(
                     "Gemma 4 E2B가 화면 요소 목록을 읽고 바뀐 버튼이나 가로막는 팝업을 찾습니다. 한 번 판단에 1~2초, 처음 불러올 때 10초 정도. 2.5GB라 Wi-Fi에서 받으세요.",
                     style = MaterialTheme.typography.bodySmall,
-                    color = Color.Gray,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 val p = ModelDownloader.progress.collectAsState().value
                 LaunchedEffect(p) { if (p == null) refresh() } // 다 받으면 "준비됨"으로
@@ -373,7 +592,8 @@ class MainActivity : ComponentActivity() {
                         OutlinedButton(onClick = { ModelDownloader.cancel() }) { Text("멈추기") }
                     }
                     localReady -> Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("🟢 준비됨", Modifier.weight(1f))
+                        Icon(Icons.Filled.CheckCircle, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                        Text("준비됨", Modifier.weight(1f).padding(start = 8.dp))
                         OutlinedButton(onClick = { deleteModel() }) { Text("지우기") }
                     }
                     else -> Button(onClick = { downloadModel() }, modifier = Modifier.fillMaxWidth()) { Text("모델 받기 (2.5GB)") }
@@ -383,7 +603,7 @@ class MainActivity : ComponentActivity() {
                 Text(
                     "로컬이 못 찾으면 클라우드에 묻습니다. 글자 없는 화면(게임)은 스크린샷을 보고 판단하며, 빠르고 정확해야 하므로 클라우드를 먼저 씁니다. 게임에 쓸 거면 키를 넣는 것을 권장합니다. Google AI Studio(aistudio.google.com)에서 무료 키를 받아 넣으세요. 키는 이 폰에만 저장되고 백업되지 않습니다.",
                     style = MaterialTheme.typography.bodySmall,
-                    color = Color.Gray,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 OutlinedTextField(
                     key, { key = it }, Modifier.fillMaxWidth(),
@@ -412,16 +632,15 @@ class MainActivity : ComponentActivity() {
         var fail by remember(initial) { mutableStateOf(initial.failText) }
         var stopped by remember(initial) { mutableStateOf(initial.stoppedText) }
         var overlay by remember(initial) { mutableStateOf(initial.showOverlay) }
-        var maxRun by remember(initial) { mutableStateOf(initial.maxRunSec.toString()) }
         Card(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("기본 설정 (알림 · 팝업 · 제한 시간)", style = MaterialTheme.typography.titleMedium)
+                Text("기본 설정 (알림 · 팝업)", style = MaterialTheme.typography.titleMedium)
                 Hint("모든 레시피의 기본값입니다. 레시피 편집에서 레시피마다 바꿀 수 있습니다.")
                 Text(
                     "알림 제목이 이 문구 그대로 나옵니다. 모드 및 루틴의 알림 트리거(앱: SmartRoutine, 키워드)로 다음 루틴을 이어서 실행할 수 있습니다.\n" +
                         "치환: {name} 레시피 이름, {id} 레시피 id, {sec} 걸린 초, {message} 결과 설명",
                     style = MaterialTheme.typography.bodySmall,
-                    color = Color.Gray,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 OutlinedTextField(success, { success = it }, Modifier.fillMaxWidth(), label = { Text("성공") }, placeholder = { Text(AppSettings.DEFAULT_SUCCESS) }, singleLine = true)
                 OutlinedTextField(fail, { fail = it }, Modifier.fillMaxWidth(), label = { Text("실패") }, placeholder = { Text(AppSettings.DEFAULT_FAIL) }, singleLine = true)
@@ -429,25 +648,15 @@ class MainActivity : ComponentActivity() {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Text("실행 중 화면 팝업")
-                        Text("오른쪽 아래에 경과 시간 · ❚❚ 일시정지 · ✕ 중지", style = MaterialTheme.typography.bodySmall, color = Color.Gray)
+                        Text("오른쪽 아래에 경과 시간 · ❚❚ 일시정지 · ✕ 중지", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     Switch(checked = overlay, onCheckedChange = { overlay = it })
                 }
-                OutlinedTextField(
-                    maxRun, { maxRun = it.filter(Char::isDigit) }, Modifier.fillMaxWidth(),
-                    label = { Text("전체 제한 시간 (초)") }, singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                )
-                Hint("레시피가 이 시간(일시정지 제외)을 넘기면 화면에 갇힌 것으로 보고 실패 처리합니다. 일시정지는 10분이 넘으면 중단합니다.")
+                Hint("일시정지는 10분이 넘으면 중단합니다.")
                 Button(
                     onClick = {
-                        val sec = maxRun.toIntOrNull()
-                        if (sec == null || sec < 10) {
-                            toast("제한 시간은 10초 이상으로 넣어 주세요")
-                            return@Button
-                        }
-                        AppSettings.save(this@MainActivity, AppSettings.Values(success, fail, stopped, overlay, sec))
-                        SrLog.i(TAG, "설정 저장: success='$success', fail='$fail', stopped='$stopped', overlay=$overlay, maxRunSec=$sec")
+                        AppSettings.save(this@MainActivity, AppSettings.Values(success, fail, stopped, overlay))
+                        SrLog.i(TAG, "설정 저장: success='$success', fail='$fail', stopped='$stopped', overlay=$overlay")
                         toast("저장했습니다")
                         refresh()
                     },
@@ -460,7 +669,11 @@ class MainActivity : ComponentActivity() {
     @Composable
     private fun StatusRow(ok: Boolean, label: String, action: Pair<String, () -> Unit>?) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(if (ok) "🟢" else "🔴")
+            Icon(
+                if (ok) Icons.Filled.CheckCircle else Icons.Filled.Warning,
+                contentDescription = if (ok) "정상" else "문제",
+                tint = if (ok) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
+            )
             Text(label, Modifier.weight(1f).padding(start = 8.dp))
             action?.let { (text, onClick) -> Button(onClick = onClick) { Text(text) } }
         }

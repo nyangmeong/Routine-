@@ -12,6 +12,7 @@ import io.nyangmeong.smartroutine.recipe.RecipeRepository
 import io.nyangmeong.smartroutine.recipe.Selector
 import io.nyangmeong.smartroutine.runner.Notifier
 import io.nyangmeong.smartroutine.runner.RecipeRunner
+import io.nyangmeong.smartroutine.screen.ScreenPrint
 import io.nyangmeong.smartroutine.screen.ScreenReader
 import io.nyangmeong.smartroutine.screen.ScreenSnapshot
 import io.nyangmeong.smartroutine.service.RoutineAccessibilityService
@@ -41,12 +42,14 @@ class RecipeRecorder(private val service: RoutineAccessibilityService) {
         const val TAG = "Recorder"
         const val POLL_MS = 400L
         const val LABEL_MAX = 30
+        /** 공백 없이 영문·숫자·_-. 로만 되어 있고 _나 숫자가 섞인 글자 (예: Main_04, img-2, btn_ok.png) */
+        val FILE_LIKE = Regex("(?=.*[_0-9])[A-Za-z0-9_.-]{3,40}")
         const val VERIFY_WINDOW_MS = 8_000L
     }
 
     private sealed class Rec {
         data class Launch(val pkg: String) : Rec()
-        data class Tap(val target: JSONObject, val scroll: Boolean, val note: String?, val desc: String) : Rec()
+        data class Tap(val target: JSONObject, val scroll: Boolean, val note: String?, val desc: String, val screen: JSONObject?) : Rec()
     }
 
     @Volatile
@@ -184,14 +187,16 @@ class RecipeRecorder(private val service: RoutineAccessibilityService) {
         synchronized(lock) {
             // 같은 화면에서 누른 요소가 여러 개 매치되면 몇 번째인지 적는다 (누르기 직전 화면 기준)
             val snap = lastSnapshot
-            if (node != null && snap != null && note == null) {
+            if (node != null && snap != null && selector.className == null) {
                 val r = Rect().also { node.getBoundsInScreen(it) }
                 val matches = snap.findAll(selector)
                 val idx = matches.indexOfFirst { r.contains(it.bounds.centerX(), it.bounds.centerY()) }
                 if (idx > 0) target.put("index", idx)
             }
-            steps += Rec.Tap(target, scrolledSinceTap, note, desc)
-            SrLog.i(TAG, "기록: tap $target scroll=$scrolledSinceTap ${note ?: ""} ($desc)")
+            // 누르기 직전 화면 (0.4초마다 읽어 둔 것). 누른 뒤 화면은 이미 바뀌었을 수 있다(탭 선택 등)
+            val screen = snap?.takeIf { it.foregroundPackage == pkg }?.let { ScreenPrint.of(it).hint() }
+            steps += Rec.Tap(target, scrolledSinceTap, note, desc, screen?.toJson())
+            SrLog.i(TAG, "기록: tap $target scroll=$scrolledSinceTap ${note ?: ""} ($desc) 화면=${screen?.name}")
             scrolledSinceTap = false
             lastTapAt = System.currentTimeMillis()
         }
@@ -206,7 +211,9 @@ class RecipeRecorder(private val service: RoutineAccessibilityService) {
         val cls = node?.className?.toString()?.substringAfterLast('.') ?: event.className?.toString()?.substringAfterLast('.').orEmpty()
         if (label.isNotEmpty()) {
             val sel = if (label.length <= LABEL_MAX) Selector(textAny = listOf(label)) else Selector(textContains = listOf(label.take(20)))
-            return Triple(sel, null, "'$label'")
+            // 웹 이미지의 대체 글자가 파일 이름(Main_04, btn_attend.png)인 경우: 지금은 찾히지만 페이지가 바뀌면 달라지기 쉽다
+            val note = if (FILE_LIKE.matches(label)) "파일 이름 같은 글자('$label'). 페이지가 바뀌면 달라질 수 있음 → 못 찾으면 AI 복구" else null
+            return Triple(sel, note, "'$label'")
         }
         val id = node?.viewIdResourceName.orEmpty()
         if (id.isNotEmpty() && Selector.isStableId(id)) return Triple(Selector(resourceId = id), null, "id=$id")
@@ -251,6 +258,7 @@ class RecipeRecorder(private val service: RoutineAccessibilityService) {
                     put("timeoutMs", 15000)
                     put("settleMs", 1500)
                     s.note?.let { put("_note", it) }
+                    s.screen?.let { put("screen", it) }
                 })
             }
             first = false

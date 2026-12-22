@@ -39,6 +39,25 @@ enum class AiMode(val key: String, val label: String) {
     }
 }
 
+/**
+ * 녹화 때 이 단계를 한 화면 (화면 지문의 구조 부분만, ScreenPrint 참고).
+ * 약한 조건이다: 앱은 마지막에 보던 탭으로 열리기도 하므로 달라도 실패시키지 않고,
+ * 로그·빠른 AI 복구 전환·AI 프롬프트에만 쓴다.
+ */
+data class ScreenHint(
+    val name: String,
+    val activity: String? = null,
+    val heading: String? = null,
+    val selected: List<String> = emptyList(),
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("name", name)
+        activity?.let { put("activity", it) }
+        heading?.let { put("heading", it) }
+        if (selected.isNotEmpty()) put("selected", JSONArray(selected))
+    }
+}
+
 data class NotifyTexts(val success: String? = null, val fail: String? = null, val stopped: String? = null)
 
 /**
@@ -120,6 +139,8 @@ sealed class Step {
         val scroll: Boolean,
         val timeoutMs: Long,
         val settleMs: Long,
+        /** 녹화 때 이 단계를 한 화면 (없으면 null) */
+        val screen: ScreenHint? = null,
     ) : Step() {
         override val label get() = (if (optional) "[선택] " else "") + "누르기: $target"
     }
@@ -227,6 +248,14 @@ object RecipeParser {
                 scroll = o.optBoolean("scroll", false),
                 timeoutMs = o.optLong("timeoutMs", if (optional) DEFAULT_OPTIONAL_TIMEOUT else DEFAULT_FIND_TIMEOUT),
                 settleMs = o.optLong("settleMs", DEFAULT_SETTLE),
+                screen = o.optJSONObject("screen")?.let { sc ->
+                    ScreenHint(
+                        name = sc.optString("name"),
+                        activity = sc.optString("activity").ifBlank { null },
+                        heading = sc.optString("heading").ifBlank { null },
+                        selected = sc.optJSONArray("selected")?.toStringList() ?: emptyList(),
+                    )
+                },
             )
         }
         "verify" -> Step.Verify(

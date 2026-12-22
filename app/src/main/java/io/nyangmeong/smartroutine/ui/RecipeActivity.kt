@@ -286,6 +286,7 @@ class RecipeActivity : ComponentActivity() {
                     Text("${i + 1}. ${describe(o)}", Modifier.weight(1f), maxLines = 3)
                 }
                 o.optString("_note").ifBlank { o.optString("note") }.takeIf { it.isNotBlank() }?.let { Hint("메모: $it") }
+                o.optJSONObject("screen")?.optString("name")?.takeIf { it.isNotBlank() }?.let { Hint("녹화 때 화면: $it") }
 
                 when (action) {
                     "tap", "verify", "ifSeen" -> TargetField(o)

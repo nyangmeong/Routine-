@@ -50,4 +50,5 @@ dependencies {
     // AI 복구의 로컬 모델: Gemma 4 E2B (.litertlm, 텍스트+이미지 입력). ML Kit GenAI Decision은 다른 앱이 앞에 있으면 막혀서 안 씀
     implementation(libs.litertlm.android)
     debugImplementation(libs.androidx.compose.ui.tooling)
+    testImplementation(libs.junit)
 }

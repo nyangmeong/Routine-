@@ -100,10 +100,26 @@ class RoutineAccessibilityService : AccessibilityService() {
     /** [since] 이후에 받은 이벤트 글자들 (최근 30초, 최대 200건 보관) */
     fun eventTextsSince(since: Long): List<EventText> = synchronized(recentEvents) { recentEvents.filter { it.at >= since } }
 
+    /** 앱별 마지막 액티비티 클래스. 창 전환 이벤트의 className 중 실제 액티비티인 것만 (다이얼로그·레이아웃 제외) */
+    private val lastActivity = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val isActivityCache = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+
+    fun activityOf(pkg: String): String? = lastActivity[pkg]
+
+    private fun trackActivity(event: AccessibilityEvent) {
+        val pkg = event.packageName?.toString() ?: return
+        val cls = event.className?.toString() ?: return
+        val isActivity = isActivityCache.getOrPut("$pkg/$cls") {
+            runCatching { packageManager.getActivityInfo(android.content.ComponentName(pkg, cls), 0); true }.getOrDefault(false)
+        }
+        if (isActivity && lastActivity.put(pkg, cls) != cls) SrLog.d(TAG, "activity $pkg/${cls.substringAfterLast('.')}")
+    }
+
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         event ?: return
         if (recorder.active) recorder.onEvent(event)
         val type = event.eventType
+        if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) trackActivity(event)
         if (type != AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED &&
             type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
             type != AccessibilityEvent.TYPE_ANNOUNCEMENT &&

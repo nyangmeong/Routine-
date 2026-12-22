@@ -2,9 +2,11 @@ package io.nyangmeong.smartroutine.ai
 
 import io.nyangmeong.smartroutine.recipe.AiMode
 import io.nyangmeong.smartroutine.recipe.Selector
+import io.nyangmeong.smartroutine.recipe.Step as RecipeStep
 import io.nyangmeong.smartroutine.runner.RecoveryContext
 import io.nyangmeong.smartroutine.runner.RecoveryOutcome
 import io.nyangmeong.smartroutine.runner.StepRecovery
+import io.nyangmeong.smartroutine.screen.ScreenPrint
 import io.nyangmeong.smartroutine.screen.ScreenReader
 import io.nyangmeong.smartroutine.screen.ScreenSnapshot
 import io.nyangmeong.smartroutine.screen.UiElement
@@ -29,6 +31,9 @@ import kotlinx.coroutines.delay
  */
 object AiRecovery : StepRecovery {
     private const val MAX_ROUNDS = 4
+
+    /** AI가 고른 것을 누른 뒤 다음 단계 요소를 기다리는 시간 (갤스 WebView는 2~3초 걸려 뜬다) */
+    private const val LOOK_AHEAD_MS = 6_000L
 
     /** 한 번의 복구에 쓰는 최대 시간 (로컬 첫 로딩 10초 + 판단 여러 번) */
     private const val MAX_RECOVERY_MS = 90_000L
@@ -59,12 +64,17 @@ object AiRecovery : StepRecovery {
         Choice("give_up", "이 화면에서는 해결할 수 없다"),
     )
 
-    private class Cand(val key: String, val element: UiElement, val label: String)
+    /**
+     * AI에게 보여 줄 요소. [element]는 누를 것, [labelEl]은 글자를 가진 것(레시피에 배울 것).
+     * 글자 없는 누름 칸(카드 FrameLayout)은 안쪽 글자를 이름으로 삼는다: 그래야 작은 모델이
+     * "누를 수 없는 '출석체크'"보다 "누를 수 있는 '발견' 탭"을 고르는 일이 없다 (QA.md I5)
+     */
+    private class Cand(val key: String, val element: UiElement, val label: String, val labelEl: UiElement, val clickable: Boolean)
 
     /** 한 번의 복구 동안 쌓이는 상태 */
     private class Run(val ctx: RecoveryContext, val settings: AiSettings.Values, val useLocal: Boolean, val useCloud: Boolean, val query: String) {
-        /** 라운드마다 본 화면. 바뀐 화면이 앞에서 본 화면으로 돌아오면 맴도는 것 (A→B→A) */
-        val visited = mutableListOf<String>()
+        /** 라운드마다 본 화면 지문. 바뀐 화면이 앞에서 본 화면으로 돌아오면 맴도는 것 (A→B→A) */
+        val visited = mutableListOf<ScreenPrint>()
 
         /** 눌러서 치운 화면의 글자 (실행이 성공하면 "보이면 누르기"로 레시피에 추가) */
         val dismissed = mutableListOf<String>()
@@ -77,7 +87,7 @@ object AiRecovery : StepRecovery {
          * 작은 모델은 목표 문장에 나온 글자(혜택)를 고르기 쉽다: QA.md G1
          */
         val excluded: MutableSet<String> = ctx.recipe.steps
-            .filterIsInstance<io.nyangmeong.smartroutine.recipe.Step.Tap>()
+            .filterIsInstance<RecipeStep.Tap>()
             .filter { it !== ctx.step }
             .flatMap { it.target.textAny }
             .map { it.trim() }
@@ -117,14 +127,16 @@ object AiRecovery : StepRecovery {
         for (round in 1..MAX_ROUNDS) {
             ctx.checkpoint()
             if (System.currentTimeMillis() > deadline) return RecoveryOutcome(false, "AI 복구가 ${MAX_RECOVERY_MS / 1000}초를 넘어 멈춤")
-            val snap = ScreenReader.snapshot(service)
+            val snap = waitForApp(ctx) ?: return RecoveryOutcome(false, "레시피의 앱(${ctx.expectedPackage})이 화면 앞에 없어 AI 복구를 멈춤")
 
             // 갇힘 방지: 다른 화면으로 갔다가 앞에서 본 화면으로 돌아왔으면 맴도는 중
-            val sig = signature(snap)
-            if (sig != run.visited.lastOrNull() && sig in run.visited) {
+            val sig = ScreenPrint.of(snap)
+            val prev = run.visited.lastOrNull()
+            if (prev != null && !prev.sameScreen(sig) && run.visited.dropLast(1).any { it.sameScreen(sig) }) {
                 return RecoveryOutcome(false, "AI가 같은 화면들을 오가며 맴돌아 멈춤 (눌러 본 것: ${run.tried.joinToString()})")
             }
             run.visited += sig
+            ctx.note("[$round] 지금 화면: ${sig.name}")
 
             // 앞 라운드에서 가로막던 화면을 치웠더니 원래 요소가 보이는 경우
             snap.find(ctx.step.target)?.let { e ->
@@ -148,13 +160,34 @@ object AiRecovery : StepRecovery {
         return RecoveryOutcome(false, "AI가 ${MAX_ROUNDS}번 시도했지만 찾지 못함")
     }
 
+    /**
+     * 레시피의 앱이 앞에 있을 때의 화면. 다른 앱(홈 화면 등)이 앞이면 잠깐 기다리고, 그래도 아니면 null.
+     * AI가 다른 앱을 누르면 안 된다: 홈 화면에서 Gemma가 바탕화면을 누른 적이 있다 (QA.md I4).
+     * 기다리는 동안 checkpoint가 "사용자가 다른 앱을 씀"으로 실행을 멈출 수 있다
+     */
+    private suspend fun waitForApp(ctx: RecoveryContext): ScreenSnapshot? {
+        val want = ctx.expectedPackage
+        val until = System.currentTimeMillis() + 3_000
+        while (true) {
+            val snap = ScreenReader.snapshot(ctx.service)
+            if (want == null || snap.foregroundPackage == want) return snap
+            if (System.currentTimeMillis() > until) return null
+            delay(500)
+            ctx.checkpoint()
+        }
+    }
+
     // ── 1. 접근성으로 읽히는 화면 ──
 
     private suspend fun readableScreen(run: Run, round: Int, snap: ScreenSnapshot, cands: List<Cand>): Step {
         val ctx = run.ctx
         if (run.useLocal) {
-            val pool = cands.take(MAX_CHOICES)
+            // 글자 없는 요소는 로컬에 주지 않는다: 'FrameLayout, 가운데'만으로는 무엇인지 몰라 엉뚱한 카드를 고른다 (QA.md I4).
+            // 스크린샷을 보는 클라우드만 고를 수 있다
+            val pool = cands.filter { it.label.isNotEmpty() }.take(MAX_CHOICES)
             val prompt = localPrompt(run, snap, pool)
+            // 잘못 고를 때 원인을 볼 수 있게 프롬프트를 남긴다 (runs/ 폴더, 실행마다 라운드별)
+            io.nyangmeong.smartroutine.runner.RunStorage.saveText(ctx.service.applicationContext, "runs", "${io.nyangmeong.smartroutine.runner.RunStorage.timestamp()}_${ctx.recipe.id}_gemma_r$round.txt", prompt)
             val t = System.currentTimeMillis()
             val answer = try {
                 GemmaLocal.generate(ctx.service, prompt, null, 6, ctx.note, "e[0-9]+|none")
@@ -186,16 +219,22 @@ object AiRecovery : StepRecovery {
     private suspend fun tapAndJudge(run: Run, before: ScreenSnapshot, pick: Cand, who: String): Step {
         val ctx = run.ctx
         val what = "'${pick.label.ifEmpty { pick.element.className.substringAfterLast('.') }}'"
+        val tappedAt = System.currentTimeMillis()
         if (!ctx.service.tap(pick.element)) return Step.Done(RecoveryOutcome(false, "$who 가 고른 $what 누르기 실패"))
         run.tried += what
         delay(1500)
         val after = ScreenReader.snapshot(ctx.service)
         if (after.foregroundPackage != before.foregroundPackage && after.foregroundPackage != null && after.foregroundPackage != "com.android.systemui") {
+            run.excluded += pick.label
+            if (after.foregroundPackage == homePackage(ctx)) {
+                // 홈 화면에서 뒤로가기는 소용없다. 다음 라운드가 앱이 돌아오길 기다리거나 멈춘다
+                ctx.note("$what 을(를) 누른 뒤 홈 화면이 됨 (앱이 닫혔거나 사용자가 홈을 누름)")
+                return Step.Next
+            }
             // 광고·외부 링크 등으로 다른 앱이 열림 → 되돌아가고 그 요소는 뺀다
             ctx.note("$what 을(를) 누르니 다른 앱(${after.foregroundPackage})이 열림 → 뒤로 가고 빼고 다시")
             ctx.service.back()
             delay(1500)
-            run.excluded += pick.label
             return Step.Next
         }
         if (signature(after) == signature(before)) {
@@ -208,9 +247,83 @@ object AiRecovery : StepRecovery {
             if (pick.label.isNotEmpty()) run.dismissed += pick.label
             return Step.Next
         }
-        learnTarget(ctx, pick.element, before)
+        // 화면이 바뀌었다고 찾던 것이라는 보장은 없다 (Gemma가 옆 탭 '발견'을 고른 적 있음, QA.md I5).
+        // 다음 단계의 요소가 나타나는지 미리 보고, 안 나타나면 되돌아가서 다시 고른다
+        val ahead = lookAhead(ctx, tappedAt)
+        if (ahead == false) {
+            ctx.note("$what 을(를) 눌렀지만 다음 단계의 요소가 안 나타남 → 잘못 고름, 되돌아가서 다시")
+            if (pick.label.isNotEmpty()) run.excluded += pick.label
+            return if (goBack(ctx, ScreenPrint.of(before))) Step.Next
+            else Step.Done(RecoveryOutcome(false, "$who 가 고른 $what 이(가) 틀렸고, 원래 화면으로 돌아가지 못함"))
+        }
+        learnTarget(ctx, pick.labelEl, before)
         learnDismissed(run)
-        return Step.Done(RecoveryOutcome(true, "$who 가 $what 을(를) 찾아 누름"))
+        return Step.Done(RecoveryOutcome(true, "$who 가 $what 을(를) 찾아 누름" + if (ahead == true) " (다음 단계 요소 확인됨)" else ""))
+    }
+
+    /**
+     * 다음 단계(누르기·확인)의 요소가 몇 초 안에 나타나는지. 확인할 수 없는 단계(대기, 조건 블록 등)면 null.
+     * 다음 단계가 스크롤하며 찾는 단계면 기다리는 뒤쪽 절반 동안 조금 넘겨 본다
+     */
+    private suspend fun lookAhead(ctx: RecoveryContext, since: Long): Boolean? {
+        val (sel, scroll) = when (val n = ctx.nextStep) {
+            is RecipeStep.Tap -> if (n.optional) return null else n.target to n.scroll
+            is RecipeStep.Verify -> n.target to false
+            else -> return null
+        }
+        val until = System.currentTimeMillis() + LOOK_AHEAD_MS
+        var scrolls = 0
+        while (true) {
+            ctx.checkpoint()
+            val snap = ScreenReader.snapshot(ctx.service)
+            if (snap.find(sel) != null) return true
+            if (ctx.service.eventTextsSince(since).any { sel.matchesText(it.text) }) return true
+            val left = until - System.currentTimeMillis()
+            if (left <= 0) return false
+            if (scroll && scrolls < 3 && left < LOOK_AHEAD_MS / 2) {
+                ctx.service.scroll(snap.mainScrollable(), forward = true)
+                scrolls++
+            }
+            delay(400)
+        }
+    }
+
+    /**
+     * [start] 화면(지문 기준)으로 돌아간다.
+     * 1. 같은 액티비티 안에서 탭만 바뀌었으면 원래 선택돼 있던 탭을 다시 누른다.
+     *    탭 전환은 뒤로가기 기록에 없어서 뒤로가기를 누르면 앱이 닫힌다 (갤스 '발견' 탭, QA.md I5)
+     * 2. 아니면 뒤로가기를 한 번씩 누르며 확인한다. 앱이 닫히면 바로 멈춘다 (홈 화면에서 더 누르지 않게)
+     */
+    private suspend fun goBack(ctx: RecoveryContext, start: ScreenPrint): Boolean {
+        fun here() = ScreenPrint.of(ScreenReader.snapshot(ctx.service))
+        val now = here()
+        if (start.selected.isNotEmpty() && now.pkg == start.pkg && now.activity == start.activity) {
+            val snap = ScreenReader.snapshot(ctx.service)
+            for (tab in start.selected) {
+                val e = snap.elements.firstOrNull { (it.text.trim() == tab || it.desc.trim() == tab) && !it.selected } ?: continue
+                ctx.service.tap(e)
+                delay(1200)
+                if (here().sameScreen(start)) {
+                    ctx.note("원래 탭 '$tab' 을(를) 다시 눌러 원래 화면(${start.name})으로 돌아옴")
+                    return true
+                }
+            }
+        }
+        repeat(3) { i ->
+            ctx.service.back()
+            delay(1200)
+            val p = here()
+            if (p.pkg != start.pkg) {
+                ctx.note("뒤로가기로 앱을 벗어남(${p.pkg}) → 더 누르지 않음")
+                return false
+            }
+            if (p.sameScreen(start)) {
+                ctx.note("뒤로 ${i + 1}번 → 원래 화면(${start.name})으로 돌아옴")
+                return true
+            }
+        }
+        ctx.note("뒤로 3번 했지만 원래 화면(${start.name})이 아님")
+        return false
     }
 
     // ── 2. 접근성으로 읽히지 않는 화면 (게임 등) ──
@@ -318,14 +431,49 @@ object AiRecovery : StepRecovery {
         val seen = HashSet<String>()
         return snap.elements.mapNotNull { e ->
             if (e.bounds.isEmpty) return@mapNotNull null
-            val label = labelOf(e)
+            var label = labelOf(e)
+            var labelEl = e
+            if (label.isEmpty() && e.clickable) {
+                snap.elements.firstOrNull { it.index > e.index && e.bounds.contains(it.bounds) && labelOf(it).isNotEmpty() }?.let {
+                    label = labelOf(it)
+                    labelEl = it
+                }
+            }
             if (label.isEmpty() && !e.clickable) return@mapNotNull null
             val lower = label.lowercase()
             if (DANGEROUS.any { lower.contains(it) }) return@mapNotNull null
             if (!seen.add(label.ifEmpty { "#${e.index}" })) return@mapNotNull null
-            Cand("e${e.index}", e, label)
+            Cand("e${e.index}", e, label, labelEl, e.clickable || hasClickableParent(e))
         }
     }
+
+    /** 글자 요소 자체는 못 눌러도 부모가 누를 수 있으면 누를 수 있는 것 (탭은 부모 ACTION_CLICK으로 누른다) */
+    private fun hasClickableParent(e: UiElement): Boolean {
+        var n = runCatching { e.node.parent }.getOrNull()
+        repeat(4) {
+            if (n == null) return false
+            if (n!!.isClickable) return true
+            n = runCatching { n!!.parent }.getOrNull()
+        }
+        return false
+    }
+
+    /**
+     * 녹화 때 화면과 지금 화면이 다를 때만 알려 준다 (같으면 군더더기: 현재 화면 이름만 넣었을 때
+     * Gemma가 탭을 고르는 쪽으로 쏠린 적이 있어 꼭 필요할 때만, QA.md I5)
+     */
+    private fun screenContext(ctx: RecoveryContext, snap: ScreenSnapshot): String? {
+        val h = ctx.step.screen ?: return null
+        val now = ScreenPrint.of(snap)
+        if (now.matches(h)) return null
+        return "주의: 이 단계는 원래 '${h.name}' 화면에서 하는 것인데, 지금은 '${now.name}' 화면이다. 원래 화면으로 가는 요소가 있으면 그것을 고른다."
+    }
+
+    private fun homePackage(ctx: RecoveryContext): String? = runCatching {
+        ctx.service.packageManager.resolveActivity(
+            android.content.Intent(android.content.Intent.ACTION_MAIN).addCategory(android.content.Intent.CATEGORY_HOME), 0,
+        )?.activityInfo?.packageName
+    }.getOrNull()
 
     /** 화면이 바뀌었는지 비교용: 앱과 보이는 글자들 */
     private fun signature(snap: ScreenSnapshot) =
@@ -338,7 +486,7 @@ object AiRecovery : StepRecovery {
         append(e.className.substringAfterLast('.'))
         if (c.label.isNotEmpty()) append(" '").append(c.label).append('\'')
         else if (e.resourceId.isNotEmpty()) append(" id=").append(e.resourceId.substringAfter(":id/"))
-        if (e.clickable) append(" (누를 수 있음)")
+        if (c.clickable) append(" (누를 수 있음)")
         val h = snap.elements.maxOfOrNull { it.bounds.bottom }?.takeIf { it > 0 }
         if (h != null) {
             val y = e.bounds.centerY().toFloat() / h
@@ -354,6 +502,7 @@ object AiRecovery : StepRecovery {
         append("너는 휴대폰 자동화 도우미다. 레시피 '").append(ctx.recipe.name).append("' 실행 중이다.\n")
         if (ctx.recipe.goal.isNotBlank()) append("레시피 목표: ").append(ctx.recipe.goal).append('\n')
         append("지금 단계는 '").append(run.query.ifBlank { ctx.step.target.toString() }).append("' 을(를) 누르는 것인데, 그 글자를 화면에서 찾지 못했다.\n")
+        screenContext(ctx, snap)?.let { append(it).append('\n') }
         ctx.nextStep?.let { append("다음 단계: ").append(it.label).append('\n') }
         if (run.tried.isNotEmpty()) append("이미 눌러 본 것: ").append(run.tried.joinToString()).append('\n')
         append("현재 화면 요소:\n")
@@ -367,9 +516,10 @@ object AiRecovery : StepRecovery {
         append("휴대폰 앱 자동화 레시피 '").append(ctx.recipe.name).append("' 실행 중.\n")
         if (ctx.recipe.goal.isNotBlank()) append("목표: ").append(ctx.recipe.goal).append('\n')
         append("지금 단계: '").append(run.query.ifBlank { ctx.step.target.toString() }).append("' 요소를 누르기. 그런데 화면에서 찾지 못했다.\n")
+        screenContext(ctx, snap)?.let { append(it).append('\n') }
         ctx.nextStep?.let { append("다음 단계: ").append(it.label).append('\n') }
         if (run.tried.isNotEmpty()) append("이미 눌러 본 것: ").append(run.tried.joinToString()).append('\n')
-        append("현재 앱: ").append(snap.foregroundPackage).append('\n')
+        append("현재 앱: ").append(snap.foregroundPackage).append(", 화면: ").append(ScreenPrint.of(snap).name).append('\n')
         if (grid) {
             append("화면에 글자 정보가 거의 없어 스크린샷을 함께 보낸다. 스크린샷을 가로 $GRID_COLS × 세로 $GRID_ROWS 칸으로 나눠 생각한다.\n")
         } else {

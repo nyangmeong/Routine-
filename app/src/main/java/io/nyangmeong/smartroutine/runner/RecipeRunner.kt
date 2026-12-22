@@ -8,10 +8,13 @@ import io.nyangmeong.smartroutine.ai.AiSettings
 import io.nyangmeong.smartroutine.ai.Improvement
 import io.nyangmeong.smartroutine.ai.RecipeImprover
 import io.nyangmeong.smartroutine.recipe.Recipe
+import io.nyangmeong.smartroutine.recipe.ScreenHint
 import io.nyangmeong.smartroutine.recipe.Selector
 import io.nyangmeong.smartroutine.recipe.Step
 import io.nyangmeong.smartroutine.screen.ScreenReader
+import io.nyangmeong.smartroutine.screen.ScreenPrint
 import io.nyangmeong.smartroutine.screen.ScreenSnapshot
+import io.nyangmeong.smartroutine.screen.ScreenTracker
 import io.nyangmeong.smartroutine.screen.UiElement
 import io.nyangmeong.smartroutine.service.RoutineAccessibilityService
 import io.nyangmeong.smartroutine.settings.AppSettings
@@ -42,6 +45,10 @@ class RecoveryContext(
     val checkpoint: suspend () -> Unit,
     val screenshot: suspend () -> Bitmap?,
     val learn: (Improvement) -> Unit,
+    /** 지금 화면 이름 (화면 지문 기준, 모르면 null) */
+    val screenName: () -> String? = { null },
+    /** 레시피가 다루는 앱 (마지막으로 실행한 앱). AI는 이 앱이 앞에 있을 때만 누른다 */
+    val expectedPackage: String? = null,
 )
 
 /** handled=true면 단계를 처리한 것(요소를 누름)으로 보고 다음 단계로 넘어간다. [message]는 로그·실패 이유에 쓴다 */
@@ -69,6 +76,10 @@ object RecipeRunner {
     private const val LEAVE_GRACE_MS = 2_000L
     private const val MAX_PAUSE_MS = 10 * 60_000L
     private const val MAX_RECOVERIES = 3
+
+    /** 녹화 때와 다른 화면이면 이만큼 찾아보고, 화면이 [STABLE_MS] 동안 그대로면 복구로 넘긴다 */
+    private const val EARLY_GIVE_UP_MS = 5_000L
+    private const val STABLE_MS = 2_000L
 
     /** 이 패키지가 앞에 와도 "사용자가 다른 앱으로 갔다"로 보지 않는다 (알림창 내리기, 우리 앱 토스트/알림) */
     private val IGNORED_FOREGROUND = setOf("com.android.systemui", "io.nyangmeong.smartroutine")
@@ -237,6 +248,9 @@ object RecipeRunner {
         val pending = mutableListOf<Improvement>()
         var recoveries = 0
 
+        /** 이번 실행에서 본 화면들과 바뀐 순서 (루프 찾기, 실행 로그) */
+        val screens = ScreenTracker()
+
         /** 일시정지로 쉰 시간 합계 (경과 시간에서 뺀다) */
         var pausedTotal = 0L
         val timeFmt = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
@@ -292,6 +306,7 @@ object RecipeRunner {
 
         private suspend fun finish(outcome: Outcome, message: String) {
             val success = outcome == Outcome.SUCCESS
+            note("화면 이력 (${screens.transitions}번 바뀜): ${screens.summary()}")
             note("결과: ${outcome.label} — $message")
             service.overlay.hide() // 결과 스크린샷에 팝업이 찍히지 않게
             delay(300)
@@ -386,8 +401,12 @@ object RecipeRunner {
                     var deadline = System.currentTimeMillis() + step.timeoutMs
                     while (true) {
                         deadline += waitIfPaused()
-                        val fg = ScreenReader.snapshot(service).foregroundPackage
-                        if (fg == step.packageName) break
+                        val snap = ScreenReader.snapshot(service)
+                        val fg = snap.foregroundPackage
+                        if (fg == step.packageName) {
+                            track(snap)
+                            break
+                        }
                         if (System.currentTimeMillis() > deadline) {
                             throw StepFailed("${step.label}: ${step.timeoutMs}ms 안에 앱이 앞으로 오지 않음 (현재 화면: $fg)")
                         }
@@ -400,7 +419,7 @@ object RecipeRunner {
                 }
 
                 is Step.Tap -> {
-                    val found = findWithRetry(step.target, step.timeoutMs, step.scroll)
+                    val found = findWithRetry(step.target, step.timeoutMs, step.scroll, expected = if (step.optional) null else step.screen)
                     if (found == null) {
                         if (step.optional) {
                             note("선택 단계: 요소가 없어 건너뜀")
@@ -412,9 +431,14 @@ object RecipeRunner {
                             delay(step.settleMs)
                             return
                         }
-                        throw StepFailed("${step.label}: ${step.timeoutMs}ms 안에 요소를 찾지 못함" + (r?.let { " — ${it.message}" } ?: ""))
+                        val why = wrongScreen?.let { "녹화 때와 다른 화면($it)에서 요소를 찾지 못함" } ?: "${step.timeoutMs}ms 안에 요소를 찾지 못함"
+                        throw StepFailed("${step.label}: $why" + (r?.let { " — ${it.message}" } ?: ""))
                     }
                     note("찾음: ${found.toLine()}")
+                    step.screen?.let { h ->
+                        val now = screens.current?.print
+                        if (now != null && !now.matches(h)) note("참고: 녹화 때 화면(${h.name})과 다름, 지금 ${now.name}")
+                    }
                     if (!service.tap(found)) throw StepFailed("${step.label}: 누르기 실패")
                     confirmPending()
                     delay(step.settleMs)
@@ -464,18 +488,42 @@ object RecipeRunner {
          * 요소가 나타날 때까지 [timeoutMs] 동안 반복해서 찾는다.
          * scroll=true면 못 찾을 때마다 아래로 넘긴다. 넘겨도 화면이 그대로면 끝에 닿은 것으로 보고 멈춘다.
          */
-        private suspend fun findWithRetry(selector: Selector, timeoutMs: Long, scroll: Boolean): UiElement? {
-            var deadline = System.currentTimeMillis() + timeoutMs
+        /** 마지막 [findWithRetry]가 녹화 때와 다른 화면이라 일찍 그만뒀으면 그 화면 이름 */
+        private var wrongScreen: String? = null
+
+        private suspend fun findWithRetry(selector: Selector, timeoutMs: Long, scroll: Boolean, expected: ScreenHint? = null): UiElement? {
+            wrongScreen = null
+            val findStart = System.currentTimeMillis()
+            var deadline = findStart + timeoutMs
+            var lastPrint: ScreenPrint? = null
+            var changedAt = findStart
             var scrolls = 0
             var reachedEnd = false
             var triedSwipe = false
             var lastSignature: String? = null
+            var justScrolled = false
             while (true) {
                 deadline += waitIfPaused()
                 val snap = ScreenReader.snapshot(service)
                 remember(snap)
                 checkUserLeft(snap.foregroundPackage)
+                track(snap, justScrolled)
+                justScrolled = false
                 snap.find(selector)?.let { return it }
+
+                // 녹화 때와 다른 화면(액티비티·제목·선택된 탭이 다름)이 2초 넘게 그대로면 남은 시간을 기다리지 않고 복구로 넘긴다.
+                // 스크롤로 찾는 중에는 끝에 닿을 때까지 기다린다
+                if (expected != null && (!scroll || reachedEnd)) {
+                    val p = ScreenPrint.of(snap)
+                    val now = System.currentTimeMillis()
+                    if (lastPrint?.sameScreen(p) != true) changedAt = now
+                    lastPrint = p
+                    if (now - findStart >= EARLY_GIVE_UP_MS && now - changedAt >= STABLE_MS && !p.matches(expected)) {
+                        note("녹화 때 화면(${expected.name})이 아니고 그대로임: 지금 ${p.name} → 기다리지 않고 복구로")
+                        wrongScreen = p.name
+                        return null
+                    }
+                }
 
                 if (System.currentTimeMillis() > deadline) {
                     note("못 찾음: $selector (현재 화면 ${snap.foregroundPackage}, 요소 ${snap.elements.size}개)")
@@ -490,6 +538,7 @@ object RecipeRunner {
                         triedSwipe = true
                         service.scroll(null, forward = true)
                         scrolls++
+                        justScrolled = true
                         delay(600)
                         continue
                     } else if (signature == lastSignature) {
@@ -499,6 +548,7 @@ object RecipeRunner {
                         lastSignature = signature
                         service.scroll(snap.mainScrollable(), forward = true)
                         scrolls++
+                        justScrolled = true
                         delay(600)
                         continue
                     }
@@ -530,6 +580,19 @@ object RecipeRunner {
                 delay(800)
             }
             return System.currentTimeMillis() - from
+        }
+
+        /**
+         * 화면 지문으로 화면이 바뀌었는지 보고 로그에 남긴다. 같은 화면들을 3번 넘게 되풀이하면 갇힌 것으로 보고 실패.
+         * (레시피는 앞으로만 가므로 정상 실행에서 A→B→A→B→A→B는 나오지 않는다)
+         */
+        private fun track(snap: ScreenSnapshot, scrolled: Boolean = false) {
+            if (snap.foregroundPackage == null || snap.foregroundPackage in IGNORED_FOREGROUND) return
+            val (prev, now) = screens.observe(snap, scrolled) ?: return
+            note("화면: ${prev?.let { "S${it.no}" } ?: "시작"} → ${now.label}")
+            screens.loop()?.let { cycle ->
+                throw StepFailed("같은 화면을 계속 오가며 갇힘: ${cycle.joinToString(" → ") { it.label }} (3번 반복)")
+            }
         }
 
         private fun remember(snap: ScreenSnapshot) {
@@ -582,6 +645,8 @@ object RecipeRunner {
                 },
                 screenshot = ::captureScreenshot,
                 learn = { pending += it },
+                screenName = { screens.current?.print?.name },
+                expectedPackage = expectedPackage,
             )
             return try {
                 r.recover(ctx).also { note("복구 ${if (it.handled) "성공" else "실패"}: ${it.message}") }

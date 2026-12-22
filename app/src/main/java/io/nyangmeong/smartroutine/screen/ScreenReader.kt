@@ -5,6 +5,7 @@ import android.graphics.Rect
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import io.nyangmeong.smartroutine.recipe.Selector
+import io.nyangmeong.smartroutine.service.RoutineAccessibilityService
 
 /** 화면의 요소 하나. [node]는 클릭할 때 쓰고, 나머지는 매칭/덤프/AI 프롬프트에 쓴다. */
 data class UiElement(
@@ -18,6 +19,8 @@ data class UiElement(
     val clickable: Boolean,
     val scrollable: Boolean,
     val bounds: Rect,
+    /** 선택된 탭·항목 (화면 지문에서 "지금 어느 탭인지"를 가른다) */
+    val selected: Boolean = false,
 ) {
     /** 한 줄 요약. 덤프 파일과 (나중에) AI 프롬프트에서 같은 형식을 쓴다. */
     fun toLine(): String = buildString {
@@ -28,6 +31,7 @@ data class UiElement(
         if (resourceId.isNotEmpty()) append(" id='").append(resourceId).append('\'')
         if (clickable) append(" (C)")
         if (scrollable) append(" (S)")
+        if (selected) append(" (SEL)")
         append(' ').append(bounds.toShortString())
     }
 }
@@ -36,6 +40,10 @@ data class UiElement(
 data class ScreenSnapshot(
     val foregroundPackage: String?,
     val elements: List<UiElement>,
+    /** 앞 앱의 마지막 액티비티 (창 전환 이벤트로 알아냄, 모르면 null) */
+    val activity: String? = null,
+    /** 활성 창 제목 (앱이 정하면 화면 이름, 아니면 앱 이름) */
+    val windowTitle: String? = null,
 ) {
     /** 텍스트/설명/id가 있거나 누를 수 있는 요소만. 빈 레이아웃 노드는 덤프를 지저분하게 만든다. */
     fun meaningful(): List<UiElement> = elements.filter {
@@ -44,6 +52,9 @@ data class ScreenSnapshot(
 
     fun toDumpText(): String = buildString {
         append("foreground=").append(foregroundPackage).append('\n')
+        append("activity=").append(activity).append('\n')
+        append("windowTitle=").append(windowTitle).append('\n')
+        append("screen=").append(ScreenPrint.of(this@ScreenSnapshot).let { "${it.name} ${it.key}" }).append('\n')
         append("elements=").append(elements.size).append(" (아래는 의미 있는 요소만)\n")
         meaningful().forEach { append(it.toLine()).append('\n') }
     }
@@ -97,6 +108,7 @@ object ScreenReader {
         }
         // getWindows()는 서비스 연결 직후 등 일부 상황에서 예외를 낼 수 있다.
         val windows = runCatching { service.windows }.getOrDefault(emptyList())
+        val title = roots.firstOrNull()?.let { r -> windows.firstOrNull { it.id == r.windowId }?.title?.toString() }
         for (w in windows) {
             if (w.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
             if (w.id in seenWindowIds) continue
@@ -108,9 +120,12 @@ object ScreenReader {
 
         val elements = mutableListOf<UiElement>()
         for (root in roots) collect(root, elements)
+        val pkg = roots.firstOrNull()?.packageName?.toString()
         return ScreenSnapshot(
-            foregroundPackage = roots.firstOrNull()?.packageName?.toString(),
+            foregroundPackage = pkg,
             elements = elements,
+            activity = pkg?.let { (service as? RoutineAccessibilityService)?.activityOf(it) },
+            windowTitle = title,
         )
     }
 
@@ -130,6 +145,7 @@ object ScreenReader {
                 clickable = node.isClickable,
                 scrollable = node.isScrollable,
                 bounds = r,
+                selected = node.isSelected,
             )
         }
         for (i in 0 until node.childCount) {

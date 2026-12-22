@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.SmartRoutine" parent="android:Theme.Material.Light.NoActionBar" />
+
+    <!-- 외부 실행 입구용: 화면에 아무것도 그리지 않고 애니메이션도 없음 -->
+    <style name="Theme.SmartRoutine.Invisible" parent="android:Theme.Translucent.NoTitleBar">
+        <item name="android:windowNoDisplay">true</item>
+        <item name="android:windowAnimationStyle">@null</item>
+    </style>
+</resources>

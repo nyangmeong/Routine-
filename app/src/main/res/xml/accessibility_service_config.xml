@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    typeAllMask: WebView(Chromium)는 서비스가 받는 이벤트 종류를 보고 접근성 트리 생성 여부를 정한다.
+      일부 이벤트만 받으면 갤스 출석 페이지(WebView) 안쪽이 비어 보인다 (2026-12-22 S25 확인).
+    flagReportViewIds: 요소의 resource-id를 받기 위해 필요 (레시피에서 id로 찾기)
+    flagIncludeNotImportantViews: 레이아웃용 노드까지 받아서 텍스트 누락을 줄임
+    flagRetrieveInteractiveWindows: 팝업/다이얼로그 창까지 탐색
+    canTakeScreenshot: 실행 결과 스크린샷 저장 (Android 11+)
+-->
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityEventTypes="typeAllMask"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:accessibilityFlags="flagDefault|flagReportViewIds|flagIncludeNotImportantViews|flagRetrieveInteractiveWindows"
+    android:canPerformGestures="true"
+    android:canRetrieveWindowContent="true"
+    android:canTakeScreenshot="true"
+    android:description="@string/accessibility_service_description"
+    android:notificationTimeout="100" />

@@ -1,0 +1,41 @@
+{
+  "id": "galaxy_store_attendance",
+  "name": "갤럭시 스토어 출석",
+  "goal": "갤럭시 스토어 혜택 탭의 출석체크 페이지(위클리 출석체크)로 가서 '출석체크하기' 버튼을 눌러 오늘 출석 도장을 받는다. 스토어 업데이트 안내가 나오면 업데이트한다. 새 주차(월요일)라 '이벤트 참여하기'와 동의가 나오면 참여·동의한 뒤 출석한다.",
+  "steps": [
+    { "action": "launch", "package": "com.sec.android.app.samsungapps", "timeoutMs": 15000 },
+    {
+      "action": "ifSeen",
+      "target": { "textAny": ["업데이트", "Update"], "className": "Button" },
+      "timeoutMs": 4000,
+      "steps": [
+        { "action": "tap", "target": { "textAny": ["업데이트", "Update"], "className": "Button" } },
+        { "action": "waitAppUpdated", "package": "com.sec.android.app.samsungapps", "timeoutMs": 300000 },
+        { "action": "launch", "package": "com.sec.android.app.samsungapps", "timeoutMs": 15000 }
+      ]
+    },
+    { "action": "tap", "target": { "textAny": ["혜택", "Benefits"] }, "timeoutMs": 10000, "settleMs": 2000 },
+    { "action": "tap", "target": { "textAny": ["출석체크", "출석 체크"] }, "timeoutMs": 10000, "settleMs": 3000 },
+    {
+      "action": "tap",
+      "target": { "textAny": ["출석체크하기", "출석 체크하기", "이벤트 참여하기", "참여하기"] },
+      "scroll": true, "timeoutMs": 20000, "settleMs": 800
+    },
+    { "action": "screenshot" },
+    {
+      "action": "ifSeen",
+      "target": { "textAny": ["동의", "동의하기", "모두 동의", "전체 동의", "동의하고 참여하기", "동의 후 참여하기"] },
+      "timeoutMs": 4000,
+      "steps": [
+        { "action": "tap", "target": { "textAny": ["동의", "동의하기", "모두 동의", "전체 동의", "동의하고 참여하기", "동의 후 참여하기"] }, "settleMs": 1500 },
+        { "action": "tap", "target": { "textAny": ["확인", "참여하기", "이벤트 참여하기"] }, "optional": true, "settleMs": 2000 },
+        { "action": "tap", "target": { "textAny": ["출석체크하기", "출석 체크하기"] }, "scroll": true, "optional": true, "timeoutMs": 15000, "settleMs": 2500 }
+      ]
+    },
+    {
+      "action": "verify",
+      "target": { "textContains": ["출석 체크가 완료", "출석체크가 완료", "출석이 완료", "이미 출석", "출석 완료", "출석하셨습니다"] },
+      "timeoutMs": 6000, "recentMs": 20000
+    }
+  ]
+}

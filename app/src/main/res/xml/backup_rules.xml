@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- AI API 키(ai.xml)는 백업에서 뺀다 -->
+<full-backup-content>
+    <exclude domain="sharedpref" path="ai.xml" />
+</full-backup-content>

@@ -1,0 +1,86 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- 실행 결과(성공/실패)를 사용자에게 알리기 위한 알림 권한 (Android 13+) -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- AI 복구(클라우드, OpenAI 호환 API) 호출용 -->
+    <uses-permission android:name="android.permission.INTERNET" />
+
+    <!-- Android 11+ 패키지 가시성: 다른 앱(갤럭시 스토어 등)의 실행 인텐트를 얻으려면 필요 -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+        <!-- 녹화할 때 런처(홈) 앱을 걸러내기 위해 -->
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.HOME" />
+        </intent>
+    </queries>
+
+    <application
+        android:allowBackup="true"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:fullBackupContent="@xml/backup_rules"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.SmartRoutine">
+
+        <service
+            android:name=".service.RoutineAccessibilityService"
+            android:exported="true"
+            android:label="@string/app_name"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <!-- 이름은 반드시 "android.accessibilityservice" (AccessibilityService.SERVICE_META_DATA).
+                 다른 이름이면 시스템이 설정 XML을 못 찾아 capabilities=0이 된다 -->
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_service_config" />
+        </service>
+
+        <!-- 실행 중 알림의 [중단] 버튼. 우리 알림에서만 쓰므로 외부에 열지 않는다 -->
+        <receiver
+            android:name=".runner.StopReceiver"
+            android:exported="false" />
+
+        <activity
+            android:name=".ui.MainActivity"
+            android:exported="true"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!--
+            외부(모드 및 루틴, 루틴+, 앱 바로가기, adb)에서 레시피를 실행하는 입구.
+            화면이 보이지 않는 투명 액티비티로, 실행 요청만 서비스에 넘기고 바로 닫힌다.
+              smartroutine://run/<레시피 id>
+              smartroutine://dump?delay=5
+              smartroutine://stop · pause · resume
+              smartroutine://record/start · save · cancel
+        -->
+        <activity
+            android:name=".entry.RunRecipeActivity"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:theme="@style/Theme.SmartRoutine.Invisible">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="smartroutine" />
+            </intent-filter>
+        </activity>
+    </application>
+
+</manifest>

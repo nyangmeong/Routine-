@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">SmartRoutine</string>
+    <string name="accessibility_service_description">레시피에 따라 화면을 읽고 버튼을 눌러 반복 작업(출석 체크 등)을 자동으로 처리합니다. 화면 내용은 기기 밖으로 보내지 않습니다(클라우드 AI를 직접 켠 경우 제외).</string>
+</resources>

@@ -31,7 +31,7 @@ import kotlinx.coroutines.delay
  *    → 좌표는 레시피에 저장하지 않는다
  *
  * 찾은 것은 [Improvement]로 남기고, 실행이 성공하면 RecipeRunner가 레시피에 저장한다.
- * 결제·구매·삭제처럼 되돌릴 수 없는 버튼은 선택지에서 뺀다.
+ * 결제·구매·삭제·설치처럼 되돌릴 수 없는 버튼은 선택지에서 뺀다 (설정 탭 "AI가 누르지 않는 버튼", [BlockedWords]).
  */
 object AiRecovery : StepRecovery {
     private const val MAX_ROUNDS = 4
@@ -63,12 +63,6 @@ object AiRecovery : StepRecovery {
         "OK", "Ok", "Close", "Cancel", "Dismiss", "Skip", "Not now", "No thanks", "Later", "Got it",
     )
 
-    private val DANGEROUS = listOf(
-        "결제", "구매", "삭제", "탈퇴", "해지", "송금", "주문", "제거", "초기화",
-        "pay", "buy", "purchase", "delete", "uninstall", "remove", "order", "reset",
-        // 글·영상을 올리거나 만드는 버튼: 목표 복구에서 Gemma가 YouTube '동영상 또는 게시물 만들기'를 고른 적 있음 (QA.md T)
-        "만들기", "게시물", "업로드", "라이브 스트리밍", "실시간 스트리밍", "create", "upload", "post", "go live",
-    )
 
     private val ACTIONS = listOf(
         Choice("target", "찾던 요소가 화면에 있다 (글자가 조금 다르거나 같은 역할의 버튼 포함)"),
@@ -148,6 +142,8 @@ object AiRecovery : StepRecovery {
         ctx.note("AI 복구 시작 ${eng.desc}, 찾는 것: '${run.query}'")
         val deadline = System.currentTimeMillis() + MAX_RECOVERY_MS
 
+        val block = blockedMatcher(service)
+        val blockedSeen = mutableSetOf<String>()
         for (round in 1..MAX_ROUNDS) {
             ctx.checkpoint()
             if (System.currentTimeMillis() > deadline) return RecoveryOutcome(false, "AI 복구가 ${MAX_RECOVERY_MS / 1000}초를 넘어 멈춤")
@@ -174,7 +170,7 @@ object AiRecovery : StepRecovery {
                 )
             }
 
-            val cands = candidates(snap).filter { it.label.isEmpty() || it.label !in run.excluded }
+            val cands = candidates(snap, block, blockedSeen, ctx.note).filter { it.label.isEmpty() || it.label !in run.excluded }
             val labeled = cands.count { it.label.isNotEmpty() }
             val step = if (labeled >= MIN_LABELED) readableScreen(run, round, snap, cands) else unreadableScreen(run, round, snap, cands)
             when (step) {
@@ -486,19 +482,33 @@ object AiRecovery : StepRecovery {
     private const val MAX_GOAL_TAPS = 6
     private const val MAX_GOAL_ASKS = 12
 
-    /** 목표 복구에서 한 화면을 아래로 넘기는 최대 횟수, 기다리기 최대 횟수 */
+    /** 목표 복구에서 한 화면을 아래로(위로) 넘기는 최대 횟수, 가로 목록 하나를 옆으로 넘기는 최대 횟수, 기다리기 최대 횟수 */
     private const val MAX_GOAL_SCROLLS = 3
+    private const val MAX_GOAL_SWIPES = 3
+
+    /** AI에게 보여 줄 가로 목록 수 (큰 것부터) */
+    private const val MAX_SIDE_LISTS = 3
     private const val MAX_GOAL_WAITS = 2
 
     /**
      * 목표 복구에서 요소 말고 고를 수 있는 행동 (PokeClaw 에이전트의 system_key·scroll·wait 참고).
-     * 쓸 수 있을 때만 보여 준다: 뒤로는 앱이 닫히지 않을 때, 넘기기는 넘길 목록이 있을 때
+     * 쓸 수 있을 때만 보여 준다: 뒤로는 앱이 닫히지 않을 때, 넘기기는 넘길 목록이 있을 때, 위로 넘기기는 그 화면을 아래로 넘긴 뒤,
+     * 옆으로 넘기기(`swipe_1`…)는 가로 목록이 있을 때 목록마다 (설명은 화면마다 만든다: [sideAction])
      */
     private val GOAL_ACTIONS = linkedMapOf(
         "back" to "뒤로 가기 (막다른 곳이거나 엉뚱한 화면일 때)",
         "scroll" to "아래로 넘겨 더 보기 (찾는 것이 화면 아래쪽에 있을 듯할 때)",
+        "scroll_up" to "위로 넘겨 다시 보기 (아래로 넘기다 찾는 것을 지나쳤을 듯할 때)",
         "wait" to "기다리기 (화면을 불러오는 중일 때)",
     )
+
+    /** 가로 목록 하나를 옆으로 넘기는 행동의 설명: 안에 보이는 글자로 어느 목록인지 알려 준다 */
+    private fun sideAction(snap: ScreenSnapshot, list: UiElement): String {
+        if (snap.isPage(list)) return "옆 페이지로 넘기기: 화면 전체가 다음 탭 페이지로 바뀐다 (지금 탭이 아니라 옆 탭에 있을 듯할 때만)"
+        val labels = snap.labelsIn(list)
+        val which = if (labels.isEmpty()) "가로 목록(위에서 ${list.bounds.top}px)" else labels.joinToString("·") { "'$it'" } + "이(가) 있는 가로 목록"
+        return "옆으로 넘기기: $which 의 다음 항목 보기 (찾는 것이 카드 줄·배너 안 오른쪽에 숨어 있을 듯할 때)"
+    }
     private const val MAX_GOAL_MS = 120_000L
 
     /** 목표 복구에서 막다른 곳이라 되돌아가는 최대 횟수 */
@@ -523,12 +533,17 @@ object AiRecovery : StepRecovery {
         val noEffect = mutableSetOf<String>()
         // 화면(구조)마다 이미 누른 것: 같은 화면에서 같은 것을 또 누르지 않는다 (YouTube 홈에서 '홈'을 세 번 누름, QA.md T)
         val triedOn = mutableListOf<Pair<ScreenHint, String>>()
+        val block = blockedMatcher(service)
+        val blockedSeen = mutableSetOf<String>()
         var asks = 0
         var backs = 0
         var waits = 0
         // 행동마다 결과 (PokeClaw처럼 누른 뒤 새로 보인 것을 알려 줘서 AI가 길이 맞는지 판단하게)
         val history = mutableListOf<String>()
         val scrolledOn = mutableListOf<ScreenHint>()
+        val scrolledUpOn = mutableListOf<ScreenHint>()
+        // 가로 목록마다 넘긴 횟수 (화면 구조 + 목록 안 글자로 가름)
+        val swiped = mutableListOf<Pair<ScreenHint, List<String>>>()
         // 시작할 때 이미 보이던 앞 단계 요소는 "새로 나타남"이 아니다
         val startSnap = ScreenReader.snapshot(service)
         val seenAtStart = ctx.resume.filter { !it.ahead && startSnap.find(it.target) != null }.map { it.index }.toSet()
@@ -583,7 +598,7 @@ object AiRecovery : StepRecovery {
 
             val here = ScreenPrint.of(snap).hint()
             val selectedTabs = here.selected.map(ScreenHint::normTab).toSet()
-            val cands = candidates(snap).filter { c ->
+            val cands = candidates(snap, block, blockedSeen, ctx.note).filter { c ->
                 c.label.isNotEmpty() && c.label !in noEffect &&
                     // 이미 선택된 탭은 눌러도 그 화면 그대로 (내용만 새로 고침)
                     !c.element.selected && ScreenHint.normTab(c.label) !in selectedTabs &&
@@ -595,11 +610,18 @@ object AiRecovery : StepRecovery {
             }
             asks++
             val up = snap.elements.firstOrNull { it.clickable && it.desc.trim() in ScreenHint.BACK_LABELS }
-            val actions = buildSet {
+            val sideLists = snap.horizontalScrollables().take(MAX_SIDE_LISTS)
+                .filter { l -> swiped.count { (h, ls) -> h.sameScreen(here) && ls == snap.labelsIn(l) } < MAX_GOAL_SWIPES }
+            val sideKeys = sideLists.mapIndexed { i, l -> "swipe_${i + 1}" to l }.toMap()
+            val actions = buildMap {
                 // 앱 첫 화면에서 시스템 뒤로는 앱을 닫으므로: 팝업이거나 ←가 있거나 이미 들어온 길이 있을 때만
-                if (snap.popup || up != null || taps.isNotEmpty()) add("back")
-                if (snap.mainScrollable() != null && scrolledOn.count { it.sameScreen(here) } < MAX_GOAL_SCROLLS) add("scroll")
-                if (waits < MAX_GOAL_WAITS) add("wait")
+                if (snap.popup || up != null || taps.isNotEmpty()) put("back", GOAL_ACTIONS.getValue("back"))
+                val main = snap.mainScrollable()
+                if (main != null && scrolledOn.count { it.sameScreen(here) } < MAX_GOAL_SCROLLS) put("scroll", GOAL_ACTIONS.getValue("scroll"))
+                // 위로는 이 화면을 아래로 넘긴 뒤에만 (처음부터 위로 넘길 것은 없다)
+                if (main != null && scrolledOn.any { it.sameScreen(here) } && scrolledUpOn.count { it.sameScreen(here) } < MAX_GOAL_SCROLLS) put("scroll_up", GOAL_ACTIONS.getValue("scroll_up"))
+                sideKeys.forEach { (k, l) -> put(k, sideAction(snap, l)) }
+                if (waits < MAX_GOAL_WAITS) put("wait", GOAL_ACTIONS.getValue("wait"))
             }
             val pick = when (val p = goalPick(ctx, eng, snap, cands, history, noEffect, asks, actions)) {
                 null -> {
@@ -625,6 +647,22 @@ object AiRecovery : StepRecovery {
                             delay(1000)
                             ctx.acted(snap, "scroll", ScreenReader.snapshot(service))
                         }
+                        "scroll_up" -> {
+                            ctx.note("[목표 $asks] AI: 위로 넘김")
+                            scrolledUpOn += here
+                            service.scroll(snap.mainScrollable(), forward = false)
+                            delay(1000)
+                            ctx.acted(snap, "scroll", ScreenReader.snapshot(service))
+                        }
+                        in sideKeys -> {
+                            val list = sideKeys.getValue(p.name)
+                            val labels = snap.labelsIn(list)
+                            ctx.note("[목표 $asks] AI: 옆으로 넘김 (${labels.joinToString("·").ifEmpty { list.toLine() }})")
+                            swiped += here to labels
+                            if (!service.swipeSideways(list, next = true)) ctx.note("옆으로 넘기기 실패")
+                            delay(1000)
+                            ctx.acted(snap, "scroll", ScreenReader.snapshot(service))
+                        }
                         else -> {
                             ctx.note("[목표 $asks] AI: 기다림")
                             waits++
@@ -632,7 +670,7 @@ object AiRecovery : StepRecovery {
                         }
                     }
                     val now = ScreenReader.snapshot(service)
-                    history += "${GOAL_ACTIONS[p.name]!!.substringBefore(" (")} → ${ScreenPrint.of(now).name}" + newOn(snap, now)
+                    history += "${actions.getValue(p.name).substringBefore(" (")} → ${ScreenPrint.of(now).name}" + newOn(snap, now)
                     continue
                 }
                 is Pick.Tap -> p.c
@@ -677,14 +715,14 @@ object AiRecovery : StepRecovery {
 
     private sealed class Pick {
         class Tap(val c: Cand) : Pick()
-        /** 요소 말고 행동 ([GOAL_ACTIONS]) */
+        /** 요소 말고 행동 ([GOAL_ACTIONS], 옆으로 넘기기 `swipe_N`) */
         class Act(val name: String) : Pick()
         object Done : Pick()
     }
 
     private suspend fun goalPick(
         ctx: GoalContext, eng: Engines, snap: ScreenSnapshot, cands: List<Cand>, history: List<String>, noEffect: Set<String>, ask: Int,
-        actions: Set<String>,
+        actions: Map<String, String>,
     ): Pick? {
         val canFinish = ctx.allowDone
         val pool = cands.take(MAX_CHOICES)
@@ -704,7 +742,7 @@ object AiRecovery : StepRecovery {
             pool.forEach { append(it.key).append(": ").append(describe(it, snap)).append('\n') }
             if (actions.isNotEmpty()) {
                 append("요소 말고 할 수 있는 행동:\n")
-                actions.forEach { append(it).append(": ").append(GOAL_ACTIONS[it]).append('\n') }
+                actions.forEach { (k, d) -> append(k).append(": ").append(d).append('\n') }
             }
         }
         val ask1 = "\n레시피 흐름과 목표, 지금까지의 결과를 보고, 막힌 단계의 요소가 있을 화면으로 가거나 목표를 이루려면 지금 할 것 하나만 답하라 (요소 번호 또는 행동 이름). " +
@@ -726,13 +764,13 @@ object AiRecovery : StepRecovery {
         object Error : GoalAnswer()
     }
 
-    private suspend fun goalLocal(ctx: GoalContext, pool: List<Cand>, prompt: String, canFinish: Boolean, ask: Int, actions: Set<String>): Pick? {
+    private suspend fun goalLocal(ctx: GoalContext, pool: List<Cand>, prompt: String, canFinish: Boolean, ask: Int, actions: Map<String, String>): Pick? {
         io.nyangmeong.smartroutine.runner.RunStorage.saveText(
             service(ctx), "runs", "${io.nyangmeong.smartroutine.runner.RunStorage.timestamp()}_${ctx.recipe.id}_goal_r$ask.txt", prompt,
         )
         val t = System.currentTimeMillis()
         val answer = try {
-            GemmaLocal.generate(ctx.service, prompt, null, 6, ctx.note, (listOf("e[0-9]+", "none") + actions + (if (canFinish) listOf("done") else emptyList())).joinToString("|"))
+            GemmaLocal.generate(ctx.service, prompt, null, 6, ctx.note, (listOf("e[0-9]+", "none") + actions.keys + (if (canFinish) listOf("done") else emptyList())).joinToString("|"))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -750,10 +788,10 @@ object AiRecovery : StepRecovery {
 
     private suspend fun goalCloud(
         ctx: GoalContext, eng: Engines, snap: ScreenSnapshot, pool: List<Cand>, text: String, canFinish: Boolean, ask: Int,
-        actions: Set<String>,
+        actions: Map<String, String>,
     ): GoalAnswer {
         val img = if (eng.settings.sendScreenshot) ctx.screenshot() else null
-        val choices = pool.map { Choice(it.key, describe(it, snap)) } + actions.map { Choice(it, GOAL_ACTIONS[it]!!) } + Choice("none", "할 것이 없음") +
+        val choices = pool.map { Choice(it.key, describe(it, snap)) } + actions.map { (k, d) -> Choice(k, d) } + Choice("none", "할 것이 없음") +
             (if (canFinish) listOf(Choice("done", "목표가 이미 이뤄졌다")) else emptyList())
         val a = try {
             CloudDecider.decide(eng.settings, text, img, listOf(CloudDecider.Question("tap", "목표를 이루려면 지금 무엇을 해야 하나? (요소를 누르거나 행동)", choices))).getValue("tap")
@@ -776,8 +814,14 @@ object AiRecovery : StepRecovery {
 
     // ── 공통 ──
 
-    /** 글자가 있거나 누를 수 있는 요소. 같은 글자는 하나만 (WebView는 같은 글자가 겹겹이 나온다). 위험한 버튼은 뺀다 */
-    private fun candidates(snap: ScreenSnapshot): List<Cand> {
+    /** 설정 탭 "AI가 누르지 않는 버튼" ([BlockedWords]) */
+    private fun blockedMatcher(context: android.content.Context) = BlockedWords.Matcher(AiSettings.load(context).blocked)
+
+    /**
+     * 글자가 있거나 누를 수 있는 요소. 같은 글자는 하나만 (WebView는 같은 글자가 겹겹이 나온다).
+     * 누르지 않을 버튼([block])은 빼고, 처음 뺀 글자는 실행 기록에 남긴다([shown]에 모음)
+     */
+    private fun candidates(snap: ScreenSnapshot, block: BlockedWords.Matcher, shown: MutableSet<String>, note: (String) -> Unit): List<Cand> {
         val seen = HashSet<String>()
         return snap.elements.mapNotNull { e ->
             if (e.bounds.isEmpty) return@mapNotNull null
@@ -790,8 +834,10 @@ object AiRecovery : StepRecovery {
                 }
             }
             if (label.isEmpty() && !e.clickable) return@mapNotNull null
-            val lower = label.lowercase()
-            if (DANGEROUS.any { lower.contains(it) }) return@mapNotNull null
+            block.hit(label)?.let { w ->
+                if (shown.add(label)) note("AI 선택지에서 뺌: '$label' (누르지 않는 버튼 '$w')")
+                return@mapNotNull null
+            }
             if (!seen.add(label.ifEmpty { "#${e.index}" })) return@mapNotNull null
             Cand("e${e.index}", e, label, labelEl, e.clickable || hasClickableParent(e))
         }

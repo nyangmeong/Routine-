@@ -87,6 +87,7 @@ import kotlinx.coroutines.launch
 import androidx.core.content.ContextCompat
 import io.nyangmeong.smartroutine.SrLog
 import io.nyangmeong.smartroutine.ai.AiSettings
+import io.nyangmeong.smartroutine.ai.BlockedWords
 import io.nyangmeong.smartroutine.ai.Choice
 import io.nyangmeong.smartroutine.ai.CloudDecider
 import io.nyangmeong.smartroutine.ai.GemmaLocal
@@ -569,6 +570,7 @@ class MainActivity : ComponentActivity() {
         var improve by remember(initial) { mutableStateOf(initial.autoImprove) }
         var shot by remember(initial) { mutableStateOf(initial.sendScreenshot) }
         var mode by remember(initial) { mutableStateOf(initial.mode) }
+        var blocked by remember(initial) { mutableStateOf(BlockedWords.format(initial.blocked)) }
         Card(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("AI 복구", style = MaterialTheme.typography.titleMedium)
@@ -616,11 +618,18 @@ class MainActivity : ComponentActivity() {
                 OutlinedTextField(model, { model = it }, Modifier.fillMaxWidth(), label = { Text("모델") }, placeholder = { Text(AiSettings.DEFAULT_CLOUD_MODEL) }, singleLine = true)
                 SwitchRow("스크린샷도 보내기", "글자 없는 화면은 꺼져 있어도 보냅니다", shot) { shot = it }
                 SwitchRow("성공하면 레시피 자동 개선", null, improve) { improve = it }
+
+                Text("AI가 누르지 않는 버튼", style = MaterialTheme.typography.titleSmall)
+                Hint("AI가 고르는 후보에서 뺍니다. 한 줄에 하나, 버튼 글자에 들어 있으면 뺍니다. 끝에 \$를 붙이면 그 글자로 끝나는 버튼만 뺍니다(설치\$: '앱 이름 설치'는 빼고 '설치된 앱' 메뉴는 둠). 레시피에 적힌 동작은 상관없습니다.")
+                OutlinedTextField(blocked, { blocked = it }, Modifier.fillMaxWidth(), label = { Text("한 줄에 하나") }, minLines = 4, maxLines = 10)
+                TextButton(onClick = { blocked = BlockedWords.format(BlockedWords.DEFAULT) }) { Text("기본값으로") }
+
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(onClick = {
-                        AiSettings.save(this@MainActivity, AiSettings.Values(enabled, key, model.ifBlank { AiSettings.DEFAULT_CLOUD_MODEL }, improve, shot, mode))
-                        SrLog.i(TAG, "AI 설정 저장: enabled=$enabled, mode=${mode.key}, key=${if (key.isBlank()) "없음" else "있음"}, model=$model, improve=$improve, shot=$shot")
-                        toast("저장했습니다")
+                        val words = BlockedWords.parse(blocked)
+                        AiSettings.save(this@MainActivity, AiSettings.Values(enabled, key, model.ifBlank { AiSettings.DEFAULT_CLOUD_MODEL }, improve, shot, mode, words))
+                        SrLog.i(TAG, "AI 설정 저장: enabled=$enabled, mode=${mode.key}, key=${if (key.isBlank()) "없음" else "있음"}, model=$model, improve=$improve, shot=$shot, 누르지 않는 버튼 ${words.size}개" + if (words == BlockedWords.DEFAULT) " (기본)" else "")
+                        toast(if (words.isEmpty()) "저장했습니다. 누르지 않는 버튼이 없어 AI가 어떤 버튼이든 누를 수 있습니다" else "저장했습니다")
                         refresh()
                     }, modifier = Modifier.weight(1f)) { Text("저장") }
                     OutlinedButton(onClick = { testAi() }, modifier = Modifier.weight(1f)) { Text("연결 테스트") }

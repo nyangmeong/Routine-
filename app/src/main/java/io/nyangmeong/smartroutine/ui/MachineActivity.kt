@@ -566,7 +566,7 @@ class MachineActivity : ComponentActivity() {
         ?: s.resourceId?.substringAfter(":id/")?.let { "id $it" } ?: s.className ?: "요소"
 
     private fun actionText(t: Transition): String = when (val a = t.action) {
-        is Action.Tap -> label(a.target) + " 누르기" + (if (t.scrollToFind) " (넘겨서 찾음)" else "")
+        is Action.Tap -> label(a.target) + " 누르기" + (if (t.scrollToFind) " (넘겨서 찾음)" else "") + (if (t.tryEach) " (나올 때까지 차례로)" else "")
         is Action.Launch -> "앱 실행 ${a.packageName}"
         is Action.Open -> "링크 열기 ${a.url}"
         Action.Back -> "뒤로"

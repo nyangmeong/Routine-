@@ -223,6 +223,27 @@ class RoutineAccessibilityService : AccessibilityService() {
         return ok
     }
 
+    /**
+     * 가로 목록을 옆으로 넘김. [next]면 다음 항목 쪽(손가락은 오른쪽에서 왼쪽으로).
+     * 접근성 넘기기 동작이 안 되면 그 목록 안에서 가로 스와이프 (가장자리는 피함: 제스처 내비게이션의 뒤로)
+     */
+    suspend fun swipeSideways(list: UiElement, next: Boolean): Boolean {
+        val action = if (next) AccessibilityNodeInfo.ACTION_SCROLL_FORWARD else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+        if (list.node.performAction(action)) {
+            SrLog.d(TAG, "swipeSideways(next=$next): ACTION_SCROLL on ${list.toLine()} → true")
+            return true
+        }
+        val b = list.bounds
+        val y = b.exactCenterY()
+        val right = b.left + b.width() * 0.8f
+        val left = b.left + b.width() * 0.2f
+        val (fromX, toX) = if (next) right to left else left to right
+        val path = Path().apply { moveTo(fromX, y); lineTo(toX, y) }
+        val ok = dispatchGestureAwait(GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(path, 0L, 300L)).build())
+        SrLog.d(TAG, "swipeSideways(next=$next): 스와이프 제스처 on ${list.toLine()} → $ok")
+        return ok
+    }
+
     fun back(): Boolean = performGlobalAction(GLOBAL_ACTION_BACK).also { SrLog.d(TAG, "back → $it") }
 
     fun home(): Boolean = performGlobalAction(GLOBAL_ACTION_HOME).also { SrLog.d(TAG, "home → $it") }

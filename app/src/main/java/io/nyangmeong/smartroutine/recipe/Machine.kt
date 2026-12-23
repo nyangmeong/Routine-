@@ -189,6 +189,11 @@ data class Transition(
     val assume: Boolean = false,
     val timeoutMs: Long = DEFAULT_TIMEOUT,
     val scrollToFind: Boolean = false,
+    /**
+     * 누르기만: 맞는 요소가 여럿이고 무엇인지 글자로 알 수 없을 때(글자 없는 같은 id 아이콘) 하나씩 눌러 보며 `to`에 도착할 때까지.
+     * 이미 본 화면이 나오면 다음 자리로 넘어간다 (명세 4.2)
+     */
+    val tryEach: Boolean = false,
     val settleMs: Long = DEFAULT_SETTLE,
     val arriveMs: Long = DEFAULT_ARRIVE,
     /** 기본 경로 순서 (1부터). null = 갈래 */
@@ -244,7 +249,7 @@ object MachineJson {
         "app", "activity", "heading", "selected", "popup", "seen", "notSeen", "sig", "final", "anytime", "recentMs", "message", "states",
     )
     private val T_KEYS = setOf(
-        "id", "from", "to", "then", "assume", "timeoutMs", "scrollToFind", "settleMs", "arriveMs", "route", "effect", "by", "stats",
+        "id", "from", "to", "then", "assume", "timeoutMs", "scrollToFind", "tryEach", "settleMs", "arriveMs", "route", "effect", "by", "stats",
     ) + ACTIONS
     private val TOP_KEYS = setOf("format", "id", "name", "goal", "app", "ai", "notify", "judge", "limits", "states", "transitions")
 
@@ -416,6 +421,7 @@ object MachineJson {
             assume = o.optBoolean("assume", false),
             timeoutMs = o.optLong("timeoutMs", Transition.DEFAULT_TIMEOUT),
             scrollToFind = o.optBoolean("scrollToFind", false),
+            tryEach = o.optBoolean("tryEach", false).also { if (it && action !is Action.Tap) errors += "$where: tryEach는 tap에만" },
             settleMs = o.optLong("settleMs", Transition.DEFAULT_SETTLE),
             arriveMs = o.optLong("arriveMs", Transition.DEFAULT_ARRIVE),
             route = if (o.has("route")) o.optInt("route").takeIf { it > 0 } ?: run { errors += "$where: route는 1 이상"; null } else null,
@@ -562,6 +568,7 @@ object MachineJson {
             is Action.Wait -> put("wait", a.ms)
         }
         if (t.scrollToFind) put("scrollToFind", true)
+        if (t.tryEach) put("tryEach", true)
         t.to?.let { put("to", pathsJson(it)) }
         if (t.then.isNotEmpty()) put("then", JSONArray().apply {
             t.then.forEach { x ->

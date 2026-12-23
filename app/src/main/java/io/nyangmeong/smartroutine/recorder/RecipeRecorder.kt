@@ -59,7 +59,11 @@ class RecipeRecorder(private val service: RoutineAccessibilityService) {
 
     private sealed class Rec {
         data class Launch(val pkg: String) : Rec()
-        data class Tap(val target: Selector, val scroll: Boolean, val note: String?, val desc: String, val before: RecordToV3.Screen?) : Rec()
+        data class Tap(
+            val target: Selector, val scroll: Boolean, val note: String?, val desc: String, val before: RecordToV3.Screen?,
+            /** 글자 없는 같은 id 요소 중 하나: 실행 때 도착할 때까지 차례로 */
+            val tryEach: Boolean = false,
+        ) : Rec()
         /** 휴대폰 뒤로가기 (카드에서 고름) */
         data class Back(val before: RecordToV3.Screen?) : Rec()
     }
@@ -233,8 +237,10 @@ class RecipeRecorder(private val service: RoutineAccessibilityService) {
     private fun onClicked(pkg: String, event: AccessibilityEvent) {
         if (pkg != currentPkg) onAppShown(pkg)
         val node = event.source
-        val (selector, note, desc) = selectorFor(node, event)
+        val (selector, note0, desc, fromChild) = selectorFor(node, event)
         var target = selector
+        var note = note0
+        var tryEach = false
         synchronized(lock) {
             // 누르기 직전 화면: 누른 시각보다 먼저 다 읽은 것 중 마지막. 0.4초마다 읽으므로 그냥 마지막 것을 쓰면
             // 누른 뒤 화면(탭이 이미 바뀜)이 섞일 수 있다. 앞 누르기 뒤로 읽은 게 없으면(너무 빨리 누름) 모름
@@ -249,18 +255,29 @@ class RecipeRecorder(private val service: RoutineAccessibilityService) {
                 val matches = snap.findAll(selector)
                 val idx = matches.indexOfFirst { r.contains(it.bounds.centerX(), it.bounds.centerY()) }
                 if (idx > 0) target = target.copy(index = idx)
+                if (fromChild && matches.size > 1) {
+                    // 글자 없는 같은 id 아이콘: 몇 번째인지는 목록이 움직이면 달라진다 → 실행 때 녹화한 자리를 먼저, 안 되면 차례로
+                    tryEach = true
+                    note = tryEachNote(selector, matches.size)
+                }
             }
             // 누르기 직전 화면 (0.4초마다 읽어 둔 것). 누른 뒤 화면은 이미 바뀌었을 수 있다(탭 선택 등)
             val screen = snap?.takeIf { it.foregroundPackage == pkg }?.let(::recScreen)
-            steps += Rec.Tap(target, scrolledSinceTap, note, desc, screen)
-            SrLog.i(TAG, "기록: tap ${target.toJson()} scroll=$scrolledSinceTap ${note ?: ""} ($desc) 화면=${screen?.name}")
+            steps += Rec.Tap(target, scrolledSinceTap, note, desc, screen, tryEach)
+            SrLog.i(TAG, "기록: tap ${target.toJson()} scroll=$scrolledSinceTap tryEach=$tryEach ${note ?: ""} ($desc) 화면=${screen?.name}")
             scrolledSinceTap = false
             lastTapAt = System.currentTimeMillis()
         }
     }
 
-    /** 누른 요소를 다시 찾을 조건. 글자 > 설명 > 자식의 글자 > 안정적인 id > 클래스(최후, AI 복구 필요) 순 */
-    private fun selectorFor(node: AccessibilityNodeInfo?, event: AccessibilityEvent): Triple<Selector, String?, String> {
+    /** 누른 요소를 다시 찾을 조건과 메모. [fromChild]: 누른 요소가 아니라 안쪽 요소의 id */
+    private data class Pick(val selector: Selector, val note: String?, val desc: String, val fromChild: Boolean = false)
+
+    private fun tryEachNote(sel: Selector, n: Int) =
+        "글자 없는 같은 id 요소(${sel.resourceId?.substringAfter(":id/")}) ${n}개 중 하나: 실행 때 다음 화면이 나올 때까지 차례로 누름"
+
+    /** 누른 요소를 다시 찾을 조건. 글자 > 설명 > 자식의 글자 > 안정적인 id > 안쪽 요소의 id > 클래스(최후, AI 복구 필요) 순 */
+    private fun selectorFor(node: AccessibilityNodeInfo?, event: AccessibilityEvent): Pick {
         val own = node?.let { it.text?.toString()?.trim().orEmpty().ifEmpty { it.contentDescription?.toString()?.trim().orEmpty() } }.orEmpty()
         val label = own.ifEmpty { node?.let { firstLabel(it, 0) }.orEmpty() }
             .ifEmpty { event.text?.joinToString(" ")?.trim().orEmpty() }
@@ -270,11 +287,13 @@ class RecipeRecorder(private val service: RoutineAccessibilityService) {
             val sel = if (label.length <= LABEL_MAX) Selector(textAny = listOf(label)) else Selector(textContains = listOf(label.take(20)))
             // 웹 이미지의 대체 글자가 파일 이름(Main_04, btn_attend.png)인 경우: 지금은 찾히지만 페이지가 바뀌면 달라지기 쉽다
             val note = if (FILE_LIKE.matches(label)) "파일 이름 같은 글자('$label'). 페이지가 바뀌면 달라질 수 있음 → 못 찾으면 AI 복구" else null
-            return Triple(sel, note, "'$label'")
+            return Pick(sel, note, "'$label'")
         }
         val id = node?.viewIdResourceName.orEmpty()
-        if (id.isNotEmpty() && Selector.isStableId(id)) return Triple(Selector(resourceId = id), null, "id=$id")
-        return Triple(Selector(className = cls.ifEmpty { "View" }), "글자/id 없는 요소 ($cls). 다시 찾기 어려움 → AI 복구 필요", cls)
+        if (id.isNotEmpty() && Selector.isStableId(id)) return Pick(Selector(resourceId = id), null, "id=$id")
+        // 글자 없는 아이콘 버튼(HoYoLAB 게임 아이콘): 안쪽 요소의 안정적인 id. 같은 id가 여럿이면 onClicked에서 차례로 누르기로
+        node?.let { stableChildId(it, 0) }?.let { cid -> return Pick(Selector(resourceId = cid), null, "안쪽 id=$cid", fromChild = true) }
+        return Pick(Selector(className = cls.ifEmpty { "View" }), "글자/id 없는 요소 ($cls). 다시 찾기 어려움 → AI 복구 필요", cls)
     }
 
     /**
@@ -286,6 +305,19 @@ class RecipeRecorder(private val service: RoutineAccessibilityService) {
         collectLabels(node, depth, all)
         SrLog.d(TAG, "카드 안 글자: $all")
         return all.firstOrNull { t -> t.none(Char::isDigit) } ?: all.firstOrNull()
+    }
+
+    /** 안쪽(깊이 3까지)에서 처음 나오는 안정적인 id. 다른 버튼 안은 보지 않는다 */
+    private fun stableChildId(node: AccessibilityNodeInfo, depth: Int): String? {
+        if (depth > 3) return null
+        for (i in 0 until node.childCount) {
+            val c = node.getChild(i) ?: continue
+            if (c.isClickable) continue
+            val cid = c.viewIdResourceName.orEmpty()
+            if (cid.isNotEmpty() && Selector.isStableId(cid)) return cid
+            stableChildId(c, depth + 1)?.let { return it }
+        }
+        return null
     }
 
     private fun collectLabels(node: AccessibilityNodeInfo, depth: Int, out: MutableList<String>) {
@@ -331,12 +363,17 @@ class RecipeRecorder(private val service: RoutineAccessibilityService) {
             popupSnap = null
         }
         if (popupClosed && !popupUnrecorded) return
+        // 앱을 켠 직후 닫힌 팝업(스플래시 등)은 누른 게 아니다
+        if (popupUnrecorded && steps.lastOrNull() is Rec.Launch && System.currentTimeMillis() - lastRecordAt < QUIET_MS) return
         if (!popupUnrecorded && System.currentTimeMillis() - lastRecordAt < QUIET_MS) return
         val before = ScreenPrint.of(prev)
         val after = ScreenPrint.of(snap)
         // 구조(액티비티·제목·탭·팝업)가 바뀐 것만. 내용만 바뀐 것은 스크롤·로딩일 수 있다
         val changed = prev.popup != snap.popup || !before.hint().sameScreen(after.hint())
-        if (!changed) return
+        if (!changed) {
+            askContentChange(prev, snap)
+            return
+        }
         // 바로 앞 화면 말고 그 전에 본 화면으로 돌아왔거나 팝업이 닫혔으면 뒤로가기였을 수 있다
         val backLike = popupClosed || visitedScreens.toList().dropLast(1).any { it.sameScreen(after.hint()) }
         // 팝업이 닫혔으면 팝업에 있던 항목 전부(닫힌 뒤 화면에 같은 글자가 있어도: 재생목록의 '셔플' 버튼 등)
@@ -368,6 +405,50 @@ class RecipeRecorder(private val service: RoutineAccessibilityService) {
                 tapCount++
                 lastRecordAt = System.currentTimeMillis()
                 SrLog.i(TAG, "기록(직접 고름): tap '$picked' 화면=${screen.name}")
+            }
+        }
+    }
+
+    /**
+     * 구조는 그대로인데 위쪽의 한 번만 나오는 글자(id 있음)가 바뀜: 클릭 신호를 안 보내는 글자 없는 아이콘을 누른 것일 수 있다
+     * (HoYoLAB 게임 아이콘: 게임 이름 글자만 바뀐다). 글자 없는 같은 id 요소 묶음을 후보로 묻고, 고르면 차례로 누르기로 기록.
+     * 넘긴 뒤인지는 보지 않는다: 게임을 바꾸면 목록이 조금 움직여 스크롤로 잡히고, 위쪽 글자는 넘겨서 잘 바뀌지 않는다
+     */
+    private fun askContentChange(prev: ScreenSnapshot, snap: ScreenSnapshot) {
+        if (prev.popup || snap.popup) return
+        val pv = ScreenView.of(prev)
+        val nv = ScreenView.of(snap)
+        val topLimit = service.resources.displayMetrics.heightPixels * 0.35
+        val changed = RecordToV3.changedIds(pv, nv).firstOrNull { id -> nv.items.first { it.id == id }.top < topLimit } ?: return
+        // 아이콘: 글자 없고, 안에 글자 있는 요소도 없는(카드가 아닌) 같은 id 요소 묶음. 위쪽부터 (글 목록의 배지보다 머리의 아이콘)
+        val all = prev.meaningful()
+        val labelled = all.filter { it.text.isNotBlank() || it.desc.isNotBlank() }
+        val groups = all
+            .filter { it.text.isBlank() && it.desc.isBlank() && it.resourceId.isNotEmpty() && Selector.isStableId(it.resourceId) }
+            .filter { e -> labelled.none { o -> e.bounds.contains(o.bounds) } }
+            .groupBy { it.resourceId }.filterValues { it.size > 1 }
+            .entries.sortedBy { (_, els) -> els.minOf { it.bounds.top } }
+        if (groups.isEmpty()) return
+        val old = RecordToV3.onceText(pv, changed)
+        val new = RecordToV3.onceText(nv, changed)
+        val choices = groups.take(3).associate { (id, els) -> "글자 없는 '${id.substringAfter(":id/")}' ${els.size}개 중 하나" to (id to els.size) }
+        SrLog.i(TAG, "누르기 기록 없이 내용이 바뀜: '$old' → '$new' (${changed.substringAfter(":id/")}), 후보 ${choices.keys}")
+        val at = steps.size
+        val screen = recScreen(prev)
+        asking = true
+        service.overlay.ask("방금 무엇을 눌렀나요?\n(이 앱은 누른 것을 알려 주지 않아요: '$old' → '$new')", choices.keys.toList(), "아무것도 안 누름 (저절로 바뀜)") { picked ->
+            synchronized(lock) {
+                asking = false
+                val (id, n) = picked?.let(choices::get) ?: run {
+                    SrLog.i(TAG, "질문: 고르지 않음")
+                    return@synchronized
+                }
+                if (!active) return@synchronized
+                val target = Selector(resourceId = id)
+                steps.add(at.coerceAtMost(steps.size), Rec.Tap(target, false, tryEachNote(target, n), "'$picked'", screen, tryEach = true))
+                tapCount++
+                lastRecordAt = System.currentTimeMillis()
+                SrLog.i(TAG, "기록(직접 고름): 차례로 누르기 ${target.toJson()} 화면=${screen.name}")
             }
         }
     }
@@ -410,14 +491,15 @@ class RecipeRecorder(private val service: RoutineAccessibilityService) {
         val recSteps = cleaned.map { s ->
             val st = when (s) {
                 is Rec.Launch -> RecordToV3.Step(RecordToV3.Act.Launch(s.pkg, fresh = first), null)
-                is Rec.Tap -> RecordToV3.Step(RecordToV3.Act.Tap(s.target, s.scroll, s.note), s.before)
+                is Rec.Tap -> RecordToV3.Step(RecordToV3.Act.Tap(s.target, s.scroll, s.note, s.tryEach), s.before)
                 is Rec.Back -> RecordToV3.Step(RecordToV3.Act.Back, s.before)
             }
             first = false
             st
         }
         // 직접 고른 누르기로 끝났으면 언제 눌렀는지 정확히 모르므로 확인 글자를 고르지 않는다 (메뉴 항목이 잡힌 적 있음)
-        val endsWithAsked = (cleaned.lastOrNull() as? Rec.Tap)?.note == ASKED_NOTE
+        // 직접 고른 누르기나 차례로 누르기(게임 바꾸기)로 끝나면 새로 나타난 글자는 바뀐 내용(글 목록)이지 완료 표시가 아니다
+        val endsWithAsked = (cleaned.lastOrNull() as? Rec.Tap)?.let { it.note == ASKED_NOTE || it.tryEach } == true
         val verify = if (endsWithAsked) null else verifyCandidate()
         val end = lastSnapshot?.takeIf { it.foregroundPackage == currentPkg }?.let(::recScreen)
         val goal = "녹화로 만든 레시피: $appName 에서 " +

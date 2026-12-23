@@ -25,6 +25,7 @@ import io.nyangmeong.smartroutine.screen.ScreenReader
 import io.nyangmeong.smartroutine.screen.ScreenSnapshot
 import io.nyangmeong.smartroutine.service.RoutineAccessibilityService
 import kotlinx.coroutines.CancellationException
+import org.json.JSONObject
 import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -68,6 +69,8 @@ internal class MachineExecution(
 
     /** 확실한 방문의 화면 특징 (sig 세기) */
     private val visits = HashMap<String, MutableList<Collection<String>>>()
+    /** 차례로 누르기 지도: 찾기 조건의 id → (화면 → (몇 번째 → 결과 화면)). 파일의 `_eachMap`에서 읽고, 성공하면 저장 */
+    private val eachMaps = HashMap<String, HashMap<String, HashMap<Int, String>>>()
 
     override fun intro() {
         note("목표: ${m.goal}")
@@ -132,6 +135,7 @@ internal class MachineExecution(
     private suspend fun act(t: Transition): Boolean {
         when (val a = t.action) {
             is Action.Tap -> {
+                if (t.tryEach) return tryEach(t, a.target)
                 val el = findWithRetry(a.target, t.timeoutMs, t.scrollToFind)
                 if (el == null) {
                     note("[${t.id}] 요소를 못 찾음: ${a.target} → 이 상태에서는 빼고 다시 고름")
@@ -160,6 +164,112 @@ internal class MachineExecution(
             is Action.Wait -> delay(a.ms)
         }
         return true
+    }
+
+    /**
+     * 차례로 누르기 ([Transition.tryEach]): 맞는 요소를 눌러 `to` 상태가 보일 때까지.
+     * 누를 때마다 목록이 움직일 수 있어(HoYoLAB: 고른 게임이 늘 둘째 자리) 매번 화면을 다시 읽는다.
+     * (지금 화면, 몇 번째) → 결과 화면을 지도로 기억한다(전에 성공한 실행의 지도도 `_eachMap`에서 읽음).
+     * 지도에 목표 화면까지 길이 있으면 그 길로, 없으면 지금 화면에서 안 눌러 본 자리, 그것도 없으면 안 눌러 본 자리가 남은 화면으로.
+     * 화면 구별은 `to` 상태의 seen에 있는 id의 글자(게임 이름), 없으면 인식 결과와 위쪽 글자 몇 개
+     */
+    private suspend fun tryEach(t: Transition, target: Selector): Boolean {
+        val to = t.to.orEmpty()
+        if (findWithRetry(target, t.timeoutMs, t.scrollToFind) == null) {
+            note("[${t.id}] 요소를 못 찾음: $target → 이 상태에서는 빼고 다시 고름")
+            return false
+        }
+        val toStates = to.mapNotNull(m::state)
+        val keyId = toStates.flatMap { it.conds.seen }.firstNotNullOfOrNull { it.resourceId }
+        val goal = toStates.flatMap { it.conds.seen }.firstOrNull { it.resourceId == keyId }?.textAny?.firstOrNull()
+        fun identity(s: ScreenSnapshot): String {
+            keyId?.let { id -> s.findAll(Selector(resourceId = id)).singleOrNull()?.let { e -> return e.text.ifBlank { e.desc }.trim() } }
+            return recognize(s, to).key + "|" + s.meaningful().filter { !it.clickable }.sortedBy { it.bounds.top }.take(4).joinToString { it.text.ifBlank { it.desc } }
+        }
+        // 도착: 인식이 `to` 안이거나, `to` 상태의 seen이 다 보임(끝 상태는 마지막 이정표 전엔 인식에서 빠지므로)
+        fun arrived(s: ScreenSnapshot): String? {
+            (recognize(s, to) as? Recognizer.Result.Known)?.state?.path?.takeIf { p -> to.any { Machine.within(p, it) } }?.let { return it }
+            return toStates.firstOrNull { st -> st.conds.seen.isNotEmpty() && st.conds.seen.all { s.find(it) != null } }?.path
+        }
+        val edges = eachMap(target)
+        val sizes = HashMap<String, Int>()
+        /** 지도에서 [from]부터 [want]인 화면까지 가장 짧은 길의 첫 자리 (자기 자신으로 가는 자리는 안 씀) */
+        fun firstStep(from: String, firstMax: Int, want: (String) -> Boolean): Int? {
+            val prev = HashMap<String, Pair<String, Int>>()
+            val queue = ArrayDeque(listOf(from))
+            val seen = hashSetOf(from)
+            while (queue.isNotEmpty()) {
+                val n = queue.removeFirst()
+                if (n != from && want(n)) {
+                    var cur = n
+                    while (prev[cur]!!.first != from) cur = prev[cur]!!.first
+                    return prev[cur]!!.second
+                }
+                for ((k, r) in edges[n].orEmpty().toSortedMap()) {
+                    if (r == n || r in seen || (n == from && k >= firstMax)) continue
+                    seen += r
+                    prev[r] = n to k
+                    queue.addLast(r)
+                }
+            }
+            return null
+        }
+        var snap = snapshot()
+        arrived(snap)?.let {
+            note("차례로 누르기: 이미 ${name(it)}")
+            return true
+        }
+        var cur = identity(snap)
+        note("차례로 누르기: '${label(target)}' 중 ${to.joinToString { name(it) }}이(가) 나올 때까지 (지도에 아는 화면 ${edges.size}개)")
+        for (attempt in 1..TRY_EACH_MAX) {
+            val els = snap.findAll(target)
+            sizes[cur] = els.size
+            val done = edges.getOrPut(cur) { HashMap() }
+            val known = goal?.let { g -> firstStep(cur, els.size) { it == g } }
+            val k = known
+                // 처음엔 녹화한 자리(index)부터: 하단 탭처럼 자리가 안 움직이면 한 번에 된다
+                ?: (if (attempt == 1 && target.index in els.indices) target.index else null)
+                ?: els.indices.firstOrNull { it !in done }
+                ?: firstStep(cur, els.size) { n -> (edges[n]?.size ?: 0) < (sizes[n] ?: Int.MAX_VALUE) }
+            if (k == null || k >= els.size) {
+                note("[${t.id}] 차례로 누르기: 보이는 자리를 다 눌러 봄 (${attempt - 1}번, 화면 ${edges.size}개)")
+                return false
+            }
+            val el = els[k]
+            note("차례로 누르기 $attempt: '$cur'에서 ${k + 1}번째${if (known != null) " (지도)" else ""} ${el.toLine()}")
+            if (!service.tap(el)) {
+                note("[${t.id}] 누르기 실패")
+                return false
+            }
+            delay(t.settleMs)
+            snap = snapshot()
+            val next = identity(snap)
+            done[k] = next
+            arrived(snap)?.let {
+                note("차례로 누르기: ${attempt}번 만에 ${name(it)}")
+                return true
+            }
+            cur = next
+        }
+        note("[${t.id}] 차례로 ${TRY_EACH_MAX}번 눌렀지만 ${to.joinToString { name(it) }}이(가) 안 나옴")
+        return false
+    }
+
+    /** 찾기 조건 [target]의 차례로 누르기 지도. 처음 부르면 같은 조건의 전이들에 저장된 `_eachMap`을 합쳐 읽는다 */
+    private fun eachMap(target: Selector): HashMap<String, HashMap<Int, String>> {
+        val key = target.resourceId ?: target.toString()
+        return eachMaps.getOrPut(key) {
+            val map = HashMap<String, HashMap<Int, String>>()
+            for (t in m.transitions) {
+                if (!t.tryEach || (t.action as? Action.Tap)?.target?.resourceId != target.resourceId) continue
+                val o = t.extra[EACH_MAP] as? JSONObject ?: continue
+                for (from in o.keys()) {
+                    val ks = o.optJSONObject(from) ?: continue
+                    for (k in ks.keys()) k.toIntOrNull()?.let { map.getOrPut(from) { HashMap() }[it] = ks.getString(k) }
+                }
+            }
+            map
+        }
     }
 
     private suspend fun then(x: Then) {
@@ -613,6 +723,13 @@ internal class MachineExecution(
         }
         mm = Learner.stats(mm, uses, fails, SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date()))
         mm = Learner.sigs(mm, visits)
+        // 차례로 누르기 지도: 같은 찾기 조건의 전이마다
+        if (eachMaps.isNotEmpty()) mm = mm.copy(transitions = mm.transitions.map { t ->
+            val map = (t.action as? Action.Tap)?.target?.takeIf { t.tryEach }?.let { eachMaps[it.resourceId ?: it.toString()] }
+            if (map.isNullOrEmpty()) t else t.copy(extra = t.extra + (EACH_MAP to JSONObject().apply {
+                map.toSortedMap().forEach { (from, ks) -> put(from, JSONObject().apply { ks.toSortedMap().forEach { (k, r) -> put(k.toString(), r) } }) }
+            }))
+        })
         if (changes.isNotEmpty()) note("배운 것: " + changes.joinToString("; "))
         if (visits.isNotEmpty()) note("화면 특징을 센 상태: " + visits.keys.joinToString { name(it) })
         val file = src.file
@@ -660,5 +777,9 @@ internal class MachineExecution(
         /** 자식 상태를 찾아 넘기는 최대 번수와, 넘긴 뒤 기다림 */
         private const val REVEAL_SCROLLS = 4
         private const val REVEAL_SETTLE_MS = 800L
+        /** 차례로 누르기 최대 횟수 (HoYoLAB 게임 10개쯤: 끝에서 끝까지 두 번 가도 됨) */
+        private const val TRY_EACH_MAX = 30
+        /** 차례로 누르기 지도를 저장하는 전이 키 (화면 → 몇 번째(0부터) → 결과 화면) */
+        private const val EACH_MAP = "_eachMap"
     }
 }

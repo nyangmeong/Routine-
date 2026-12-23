@@ -5,7 +5,7 @@ import io.nyangmeong.smartroutine.screen.ScreenPrint
 /** AI가 본 화면: 아는 상태면 [state], 아니면 화면 요약으로 새 상태를 만든다 */
 data class SeenScreen(val state: String?, val view: ScreenView, val name: String)
 
-/** AI 행동 하나: [action] = 누른 글자, "back", "scroll" */
+/** AI 행동 하나: [action] = 누른 글자, "back", "scroll"(아래·위·옆으로 넘기기 모두. 화면을 옮기지 않아 전이로 만들지 않음) */
 data class TraceStep(val from: SeenScreen, val action: String, val to: SeenScreen)
 
 /**

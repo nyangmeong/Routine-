@@ -87,10 +87,13 @@ class Recognizer(val m: Machine, private val salt: String = m.id) {
 
     private class Cand(val s: MState, val depth: Int, val score: Float)
 
-    /** 형제(같은 부모의 자식, 또는 최상위끼리)의 필수 특징 합: 이 상태 점수에서 무게 0 */
-    private val siblingRequired: Map<String, Set<String>> = m.allStates.associate { s ->
+    /**
+     * 형제(같은 부모의 자식, 또는 최상위끼리)의 sig에 있는 특징(버릴 것 빼고) 합: 이 상태 점수에서 무게 0.
+     * 형제와 같이 가진 특징은 둘을 가르지 못한다 (내용으로 나눈 형제는 머리·하단 탭이 같다)
+     */
+    private val siblingShared: Map<String, Set<String>> = m.allStates.associate { s ->
         val sibs = (s.parentPath?.let { m.state(it)?.children } ?: m.states).filter { it !== s }
-        s.path to sibs.flatMap { it.sig?.required.orEmpty() }.toSet()
+        s.path to sibs.flatMap { sib -> sib.sig?.let { g -> g.f.keys.filter { g.kind(it) != Sig.Kind.DROP } }.orEmpty() }.toSet()
     }
 
     /** 글자만으로 알아보는 상태: 자신과 조상에 구조 조건도 sig도 없음 (끝 상태는 빼고) */
@@ -127,8 +130,9 @@ class Recognizer(val m: Machine, private val salt: String = m.id) {
             if (s.path in weak && expected.none { Machine.within(s.path, it) }) continue
             if (!hardMatch(s, app, v, recent)) continue
             val sc = score(s, feats)
-            // 아직 후보뿐인 sig(녹화 직후 등)는 예상 상태(와 그 조상)를 막지 않는다: 첫 화면의 추천 목록은 다음엔 다르다
-            val lenient = s.sig?.required.isNullOrEmpty() && expected.any { Machine.within(it, s.path) }
+            // 아직 후보뿐인 sig(녹화 직후 등)는 예상 상태(와 그 조상)를 막지 않는다: 첫 화면의 추천 목록은 다음엔 다르다.
+            // 자기 seen 조건이 맞은 상태도 (내용으로 나눈 자식: 게임 이름 글자가 맞으면 그 화면)
+            val lenient = s.sig?.required.isNullOrEmpty() && (expected.any { Machine.within(it, s.path) } || s.conds.seen.isNotEmpty())
             if (sc < threshold(s) && !lenient) continue
             out += Cand(s, depth, sc)
             visit(s.children, app, depth + 1, v, feats, finals, recent, expected, out)
@@ -154,7 +158,7 @@ class Recognizer(val m: Machine, private val salt: String = m.id) {
     /** 특징 점수 (명세 3.8): 있는 특징의 무게 합 ÷ 전체 무게 합. sig가 없거나 무게 합이 0이면 1 */
     fun score(s: MState, feats: Set<String>): Float {
         val sig = s.sig ?: return 1f
-        val zero = siblingRequired[s.path].orEmpty()
+        val zero = siblingShared[s.path].orEmpty()
         var all = 0f
         var got = 0f
         for (k in sig.f.keys) {

@@ -58,6 +58,11 @@ data class ScreenSnapshot(
         append("windowTitle=").append(windowTitle).append('\n')
         if (popup) append("popup=true\n")
         append("screen=").append(ScreenPrint.of(this@ScreenSnapshot).let { "${it.name} ${it.key}" }).append('\n')
+        // 넘기기 대상: 세로(아래·위로 넘기기)와 가로 목록(옆으로 넘기기)을 요소 번호로
+        mainScrollable()?.let { append("scrollMain=").append(it.index).append('\n') }
+        horizontalScrollables().takeIf { it.isNotEmpty() }?.let { hs ->
+            append("scrollSide=").append(hs.joinToString(" ") { h -> "${h.index}" + labelsIn(h).joinToString("·", "(", ")").takeIf { it != "()" }.orEmpty() }).append('\n')
+        }
         append("elements=").append(elements.size).append(" (아래는 의미 있는 요소만)\n")
         meaningful().forEach { append(it.toLine()).append('\n') }
     }
@@ -71,8 +76,36 @@ data class ScreenSnapshot(
      * 삼성 설정처럼 바깥 ScrollView(접히는 헤더)와 안쪽 RecyclerView(실제 목록)가 같은 크기로 겹칠 때
      * 바깥 것을 고르면 헤더만 접히고 목록은 안 내려간다.
      */
-    fun mainScrollable(): UiElement? = elements.filter { it.scrollable }
-        .maxWithOrNull(compareBy<UiElement>({ it.bounds.width().toLong() * it.bounds.height() }, { it.index }))
+    /**
+     * 위아래로 넘길 큰 목록. 세로 목록을 먼저 고른다: 화면에서 가장 큰 것이 가로 배너·ViewPager면
+     * "아래로 넘기기"가 옆으로 넘어가 버린다. 세로 목록이 없으면 예전처럼 가장 큰 것
+     */
+    fun mainScrollable(): UiElement? {
+        val all = elements.filter { it.scrollable }
+        val byArea = compareBy<UiElement>({ it.bounds.width().toLong() * it.bounds.height() }, { it.index })
+        return all.filterNot(::isHorizontal).maxWithOrNull(byArea) ?: all.maxWithOrNull(byArea)
+    }
+
+    /**
+     * 옆으로 넘기는 목록(카드 줄, 배너, 탭 페이지). 작은 목록(카드 줄·배너)을 큰 것부터 먼저, 탭 페이지([isPage])는 뒤에.
+     * 탭 페이지를 넘기면 화면 전체가 다른 탭으로 바뀌어서, 카드 줄 안을 찾을 때 먼저 고르면 엉뚱한 데로 간다
+     * (S25 갤스 게임 탭: Gemma가 맨 앞의 탭 페이지만 넘겨 추천 → 인기 → 사전 예약으로 맴돎, QA.md AF)
+     */
+    fun horizontalScrollables(): List<UiElement> = elements.filter { it.scrollable && isHorizontal(it) }
+        .sortedWith(compareBy<UiElement> { isPage(it) }.thenByDescending { it.bounds.width().toLong() * it.bounds.height() })
+
+    /** 화면 높이의 40% 넘게 차지하는 가로 목록 = 탭 페이지(ViewPager로 된 하위 탭 등) */
+    fun isPage(list: UiElement): Boolean {
+        val screenH = elements.maxOfOrNull { it.bounds.bottom } ?: return false
+        return screenH > 0 && list.bounds.height() >= screenH * 0.4
+    }
+
+    /** [list] 안에 보이는 글자 (앞에서부터 [max]개). AI에게 어느 가로 목록인지 알려 줄 때 */
+    fun labelsIn(list: UiElement, max: Int = 2): List<String> = elements.asSequence()
+        .filter { it !== list && list.bounds.contains(it.bounds) }
+        .map { it.text.ifBlank { it.desc }.replace('\n', ' ').trim(' ', ',', '·') }
+        .filter { it.isNotEmpty() && it.length <= 20 }
+        .distinct().take(max).toList()
 
     private fun matches(e: UiElement, s: Selector): Boolean = s.matches(e.text, e.desc, e.resourceId, e.className)
 }
@@ -146,4 +179,17 @@ object ScreenReader {
             node.getChild(i)?.let { collect(it, out) }
         }
     }
+}
+
+/**
+ * 가로 목록인지: 클래스(HorizontalScrollView·ViewPager), 접근성 목록 정보(한 줄에 여러 칸), 아니면 모양(가로가 세로의 두 배 넘음).
+ * 접근성이 넘기는 방향을 직접 알려 주지 않아서 이 셋으로 짐작한다
+ */
+fun isHorizontal(e: UiElement): Boolean {
+    val c = e.className
+    if (c.endsWith("HorizontalScrollView") || c.contains("ViewPager")) return true
+    val info = runCatching { e.node.collectionInfo }.getOrNull()
+    if (info != null && info.rowCount == 1 && info.columnCount > 1) return true
+    if (info != null && info.columnCount <= 1 && info.rowCount > 1) return false
+    return e.bounds.width() >= 2 * e.bounds.height()
 }

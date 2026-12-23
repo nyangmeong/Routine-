@@ -27,6 +27,8 @@ object AiSettings {
         val sendScreenshot: Boolean,
         /** 기본 AI 방식 (OFF는 [enabled]로 대신하므로 AUTO/LOCAL/CLOUD만) */
         val mode: AiMode = AiMode.AUTO,
+        /** AI가 누르지 않는 버튼 ([BlockedWords]). 고친 적 없으면 기본 목록 */
+        val blocked: List<String> = BlockedWords.DEFAULT,
     ) {
         val cloudReady get() = enabled && apiKey.isNotBlank()
     }
@@ -40,6 +42,8 @@ object AiSettings {
             autoImprove = p.getBoolean("auto_improve", true),
             sendScreenshot = p.getBoolean("send_screenshot", false),
             mode = AiMode.of(p.getString("mode", null))?.takeIf { it != AiMode.OFF } ?: AiMode.AUTO,
+            // 키가 없으면 기본 목록, 있으면(비운 것도) 사용자가 고친 목록
+            blocked = if (p.contains("blocked_words")) BlockedWords.parse(p.getString("blocked_words", null).orEmpty()) else BlockedWords.DEFAULT,
         )
     }
 
@@ -51,6 +55,10 @@ object AiSettings {
             .putBoolean("auto_improve", v.autoImprove)
             .putBoolean("send_screenshot", v.sendScreenshot)
             .putString("mode", v.mode.key)
+            .apply {
+                // 기본 목록 그대로면 저장하지 않는다: 나중에 앱이 기본 목록을 늘리면 따라가게
+                if (v.blocked == BlockedWords.DEFAULT) remove("blocked_words") else putString("blocked_words", BlockedWords.format(v.blocked))
+            }
             .apply()
     }
 }

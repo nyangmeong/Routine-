@@ -564,6 +564,7 @@ object AiRecovery : StepRecovery {
             ctx.note("$why → $from 되돌아가서 다른 길")
             if (!snap.popup && up != null) service.tap(up) else service.back()
             delay(1500)
+            ctx.acted(snap, "back", ScreenReader.snapshot(service))
             backs++
             history += "$why → 뒤로 → ${ScreenPrint.of(ScreenReader.snapshot(service)).name}"
             if (taps.isNotEmpty()) taps.removeAt(taps.lastIndex)
@@ -576,6 +577,7 @@ object AiRecovery : StepRecovery {
             val snap = waitForApp(service, ctx.expectedPackage, ctx.checkpoint)
                 ?: return GoalOutcome.Failed("레시피의 앱(${ctx.expectedPackage})이 화면 앞에 없어 멈춤" + path(taps))
             resumeOn(snap)?.let { (p, why) -> return GoalOutcome.Resume("레시피 ${p.index + 1}단계로 복귀: $why" + path(taps), p.index, taps.toList()) }
+            ctx.takeover?.invoke(snap, history.isNotEmpty())?.let { return GoalOutcome.Resume(it + path(taps), -1, taps.toList()) }
             if (taps.size >= MAX_GOAL_TAPS || asks >= MAX_GOAL_ASKS) return GoalOutcome.Failed("${taps.size}번 눌렀지만 목표에 닿지 못함" + path(taps))
             if (System.currentTimeMillis() > deadline) return GoalOutcome.Failed("${MAX_GOAL_MS / 1000}초를 넘어 멈춤" + path(taps))
 
@@ -612,6 +614,7 @@ object AiRecovery : StepRecovery {
                             ctx.note("[목표 $asks] AI: 뒤로")
                             if (!snap.popup && up != null) service.tap(up) else service.back()
                             delay(1500)
+                            ctx.acted(snap, "back", ScreenReader.snapshot(service))
                             // 뒤로 간 길은 배울 길에서 뺀다
                             if (taps.isNotEmpty()) taps.removeAt(taps.lastIndex)
                         }
@@ -620,6 +623,7 @@ object AiRecovery : StepRecovery {
                             scrolledOn += here
                             service.scroll(snap.mainScrollable(), forward = true)
                             delay(1000)
+                            ctx.acted(snap, "scroll", ScreenReader.snapshot(service))
                         }
                         else -> {
                             ctx.note("[목표 $asks] AI: 기다림")
@@ -656,6 +660,7 @@ object AiRecovery : StepRecovery {
             history += "'${pick.label}' 누름 → ${ScreenPrint.of(after).name}" + newOn(snap, after)
             taps += pick.label
             ctx.moved(before.hint(), pick.label, ScreenPrint.of(after).hint())
+            ctx.acted(snap, pick.label, after)
             if (reachedNow != null) return GoalOutcome.Reached("목표 도착 ($reachedNow)" + path(taps), taps.toList())
         }
     }

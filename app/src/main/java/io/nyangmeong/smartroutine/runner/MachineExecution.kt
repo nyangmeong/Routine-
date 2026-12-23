@@ -1,0 +1,606 @@
+package io.nyangmeong.smartroutine.runner
+
+import io.nyangmeong.smartroutine.SrLog
+import io.nyangmeong.smartroutine.ai.AiSettings
+import io.nyangmeong.smartroutine.recipe.Action
+import io.nyangmeong.smartroutine.recipe.Learner
+import io.nyangmeong.smartroutine.recipe.Recipe
+import io.nyangmeong.smartroutine.recipe.RecipeRepository
+import io.nyangmeong.smartroutine.recipe.SeenScreen
+import io.nyangmeong.smartroutine.recipe.SigFeatures
+import io.nyangmeong.smartroutine.recipe.TraceStep
+import io.nyangmeong.smartroutine.recipe.FinalKind
+import io.nyangmeong.smartroutine.recipe.MState
+import io.nyangmeong.smartroutine.recipe.Machine
+import io.nyangmeong.smartroutine.recipe.Planner
+import io.nyangmeong.smartroutine.recipe.Recognizer
+import io.nyangmeong.smartroutine.recipe.ScreenView
+import io.nyangmeong.smartroutine.recipe.Selector
+import io.nyangmeong.smartroutine.recipe.Stabilizer
+import io.nyangmeong.smartroutine.recipe.Then
+import io.nyangmeong.smartroutine.recipe.Transition
+import io.nyangmeong.smartroutine.screen.ScreenPrint
+import io.nyangmeong.smartroutine.screen.ScreenReader
+import io.nyangmeong.smartroutine.screen.ScreenSnapshot
+import io.nyangmeong.smartroutine.service.RoutineAccessibilityService
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+/**
+ * 상태 머신(v3) 실행 (명세 5.1, AI는 5.4, 배우기는 5.5).
+ *
+ * 한 바퀴: 지금 상태 → [Planner]가 고른 전이 하나 실행 → then·settleMs → `to`가 인식될 때까지 기다림.
+ * - 진행 상태(조건 없음)는 화면으로 알 수 없어, 다음에 누를 요소가 보이거나 갈 곳이 그것뿐이면 들어간 것으로 본다
+ * - 요소를 못 찾은 전이는 그 상태에서 빼고 다시 고른다. 같은 전이 [Machine.limit] sameTransition번 넘으면 어디서든 뺀다
+ * - 모르는 상태이거나 길이 없으면 `@any` 전이, 그다음 AI (명세 5.4): AI는 상태 머신이 이어받을 수 있는 상태에 오면 멈춘다
+ * - 성공하면 배운다 (명세 5.5): AI가 찾은 길, 전이 사용 기록, 화면 특징. v3 파일일 때만 저장
+ */
+internal class MachineExecution(
+    service: RoutineAccessibilityService,
+    private val src: RecipeRepository.MachineSource,
+    source: String,
+) : RunBase(service, src.machine.id, src.machine.name, src.machine.notify, source) {
+    val m: Machine = src.machine
+    private val notes = src.notes
+    private val rec = Recognizer(m)
+    private val planner = Planner(m)
+    private val stab = Stabilizer(m.limit("recognizeMs"))
+
+    private var current = Machine.START
+    private var passed = 0
+    private var executed = 0
+    private val uses = HashMap<String, Int>()
+    private val exclude = HashSet<String>()
+    private val failedAt = HashSet<Pair<String, String>>()
+
+    /** 끝 상태를 못 봤지만 반응으로 추정한 성공 (명세 3.6) */
+    private var assumed: String? = null
+
+    private val fails = HashMap<String, Int>()
+    private var aiRuns = 0
+
+    /** AI가 지나간 길과, 그때 요소를 못 찾았던 이정표 (배우기) */
+    private val traces = mutableListOf<Pair<List<TraceStep>, Transition?>>()
+
+    /** 확실한 방문의 화면 특징 (sig 세기) */
+    private val visits = HashMap<String, MutableList<Collection<String>>>()
+
+    override fun intro() {
+        note("목표: ${m.goal}")
+        note("상태 머신 실행 (v3): 상태 ${m.allStates.size}개, 전이 ${m.transitions.size}개")
+        note("이정표: " + planner.milestones.joinToString(" → ") { "[${it.id}] ${describe(it)}" }.ifEmpty { "없음" })
+        notes.forEach { note("변환: $it") }
+        if (m.judge == "ai") note("참고: judge=ai(AI 판단)는 아직 지원 안 함")
+    }
+
+    override suspend fun body(): String {
+        if (m.transitions.none { Machine.START in it.from }) {
+            note("@start에서 나가는 전이가 없어 지금 화면부터 인식")
+            current = recognizeOrFail(emptyList(), Transition.DEFAULT_ARRIVE, "시작 화면")
+        }
+        while (true) {
+            waitIfPaused()
+            when (val n = planner.next(current, passed, exclude, failedAt)) {
+                is Planner.Next.Finished -> return finished(n.state)
+                is Planner.Next.NoPath -> {
+                    val why = "${name(current)}에서 목표(${n.goal.joinToString { name(it) }})로 가는 길이 없음" + failedText()
+                    if (!tryAny() && !ai(noPathSituation(n.goal))) throw StepFailed(why + (lastAiFail?.let { " / AI: $it" } ?: ""))
+                }
+                is Planner.Next.Run -> step(n.t, n.milestone, n.path)
+            }
+        }
+    }
+
+    private fun finished(s: MState): String {
+        val how = "전이 ${executed}번, ${elapsedSec()}초"
+        return when (s.final) {
+            FinalKind.FAIL -> throw StepFailed(s.message ?: "끝 상태 '${s.name}'(실패)에 도착")
+            FinalKind.ALREADY -> "이미 완료 ('${s.name}', $how)"
+            else -> assumed?.let { "완료 (추정: $it, $how)" } ?: "완료 ('${s.name}', $how)"
+        }
+    }
+
+    /** 전이 하나: 동작 → then → settleMs → 도착 확인 */
+    private suspend fun step(t: Transition, milestone: Boolean, path: List<Transition>) {
+        if (++executed > m.limit("maxTransitions")) throw StepFailed("전이를 ${m.limit("maxTransitions")}번 넘게 실행함 (갇힘)")
+        val n = (uses[t.id] ?: 0) + 1
+        if (n > m.limit("sameTransition")) {
+            note("[${t.id}] 같은 전이를 ${n - 1}번 해서 이번 실행에서는 더 안 씀")
+            exclude += t.id
+            return
+        }
+        uses[t.id] = n
+        val head = if (milestone) "이정표 ${passed + 1}/${planner.milestones.size}" else "길 " + path.joinToString(" → ") { it.id }
+        note("── [${t.id}] ${describe(t)}  (${name(current)} → ${t.to?.joinToString { name(it) } ?: "모름"}, $head)")
+        val before = snapshot()
+        if (!act(t)) {
+            failedAt += t.id to current
+            fails[t.id] = (fails[t.id] ?: 0) + 1
+            return
+        }
+        for (x in t.then) then(x)
+        delay(t.settleMs)
+        if (milestone) passed++
+        arrive(t, before)
+    }
+
+    /** 동작. 요소를 못 찾았거나 누르기가 안 되면 false (이 상태에서 이 전이를 빼고 다시 고른다) */
+    private suspend fun act(t: Transition): Boolean {
+        when (val a = t.action) {
+            is Action.Tap -> {
+                val el = findWithRetry(a.target, t.timeoutMs, t.scrollToFind)
+                if (el == null) {
+                    note("[${t.id}] 요소를 못 찾음: ${a.target} → 이 상태에서는 빼고 다시 고름")
+                    return false
+                }
+                note("찾음: ${el.toLine()}")
+                if (!service.tap(el)) {
+                    note("[${t.id}] 누르기 실패")
+                    return false
+                }
+            }
+            is Action.Launch -> {
+                service.launchApp(a.packageName, a.fresh).onFailure { throw StepFailed("앱 실행 실패 (${a.packageName}): ${it.message}") }
+                awaitForeground(a.packageName, maxOf(t.timeoutMs, LAUNCH_MS), "앱 실행: ${a.packageName}")
+            }
+            is Action.Open -> {
+                val pkg = service.openUrl(a.url, a.packageName).getOrElse { throw StepFailed("링크 열기 실패: ${it.message}") }
+                awaitForeground(pkg, maxOf(t.timeoutMs, LAUNCH_MS), "링크 열기: ${a.url}")
+            }
+            Action.Back -> if (!service.back()) throw StepFailed("뒤로가기 실패")
+            Action.Home -> if (!service.home()) throw StepFailed("홈 이동 실패")
+            is Action.Scroll -> if (!service.scroll(ScreenReader.snapshot(service).mainScrollable(), a.down)) {
+                note("[${t.id}] 넘기기 실패")
+                return false
+            }
+            is Action.Wait -> delay(a.ms)
+        }
+        return true
+    }
+
+    private suspend fun then(x: Then) {
+        when (x) {
+            is Then.Wait -> delay(x.ms)
+            is Then.Screenshot -> {
+                val bmp = captureScreenshot() ?: throw StepFailed("스크린샷 실패")
+                val f = RunStorage.savePng(service.applicationContext, "runs", "${ts}_${runId}_step.png", bmp)
+                note("스크린샷 저장: ${f?.name}")
+            }
+            is Then.WaitAppUpdated -> {
+                val pm = service.packageManager
+                var deadline = System.currentTimeMillis() + x.timeoutMs
+                while (true) {
+                    deadline += waitIfPaused()
+                    val updatedAt = runCatching { pm.getPackageInfo(x.packageName, 0).lastUpdateTime }.getOrNull()
+                    if (updatedAt != null && updatedAt >= startedAt) {
+                        note("업데이트 설치 확인 (${elapsedSec()}초 경과)")
+                        break
+                    }
+                    if (System.currentTimeMillis() > deadline) throw StepFailed("${x.timeoutMs / 1000}초 안에 업데이트가 끝나지 않음 (${x.packageName})")
+                    delay(2_000)
+                }
+                delay(1_500)
+            }
+        }
+    }
+
+    /**
+     * 도착 확인 (명세 5.1). `to`의 상태가 인식되면 그 상태로.
+     * - 진행 상태: 그 상태에서 다음에 누를 요소가 보이거나, `to`가 진행 상태뿐이면 들어간 것으로
+     * - 끝 상태로 가는 `assume` 전이: 끝 상태를 못 봐도 화면이 반응했으면 추정 성공
+     * - 예상 밖의 아는 상태(출발 상태가 아님)면 기록하고 그 상태에서 계속
+     */
+    private suspend fun arrive(t: Transition, before: ScreenSnapshot) {
+        val to = t.to.orEmpty()
+        if (to.isEmpty()) {
+            current = recognizeOrFail(emptyList(), t.arriveMs, "[${t.id}] 뒤 화면")
+            return
+        }
+        val states = to.mapNotNull(m::state)
+        // 조건 없는 끝 상태(확인 단계 없이 녹화한 레시피): 화면으로 볼 수 없으니 반응이 있으면 추정 성공
+        val bareFinal = states.firstOrNull { it.final != null && it.isProgress }
+        val progress = states.filter { it.isProgress && it.final == null }.map { it.path }
+        if (bareFinal == null && progress.size == to.size) {
+            current = progress.first()
+            note("진행 상태 ${name(current)} (화면으로 알 수 없는 상태)")
+            return
+        }
+        // 출발 상태가 곧 도착 상태(같은 탭 안에서 목록 → 상세 등)면 화면이 반응하기 전에는 도착으로 보지 않는다
+        val selfLoop = to.any { Machine.within(current, it) }
+        var moved = false
+        val probes = progress.associateWith { probe(it) }
+        stab.reset()
+        var deadline = System.currentTimeMillis() + t.arriveMs
+        var last: Recognizer.Result = Recognizer.Result.Unknown
+        var snap = before
+        while (true) {
+            deadline += waitIfPaused()
+            snap = snapshot()
+            if (!moved && reacted(t, before, snap)) moved = true
+            val r = recognize(snap, to)
+            last = r
+            val ok = stab.feed(r, System.currentTimeMillis())
+            if (ok is Recognizer.Result.Known) {
+                val s = ok.state
+                when {
+                    s.final != null -> return enter(s, "도착 (" + evidence(s, snap) + ")")
+                    to.any { Machine.within(s.path, it) } -> if (!selfLoop || moved) {
+                        visit(s, snap)
+                        return enter(s, "도착")
+                    }
+                    // 예상 상태의 부모: 페이지는 왔고 안의 글자가 아직 안 뜸 → 더 기다림
+                    to.any { Machine.within(it, s.path) } -> Unit
+                    // 조건 없는 끝 상태로 가는 전이: 아는 화면이 보여도 반응으로 끝을 판단한다
+                    bareFinal == null && t.from.none { Machine.within(s.path, it) } -> return enter(s, "예상 밖 도착 (예상: ${to.joinToString { name(it) }})")
+                }
+            }
+            if (bareFinal != null && moved) return assume(t, bareFinal)
+            for ((p, sel) in probes) {
+                if (sel != null && snap.find(sel) != null) {
+                    current = p
+                    note("진행 상태 ${name(p)} (다음에 누를 '${label(sel)}' 보임)")
+                    return
+                }
+            }
+            if (System.currentTimeMillis() > deadline) break
+            delay(POLL_MS)
+        }
+        if (bareFinal != null) {
+            // 켜고 끄는 버튼(셔플 등)은 눌러도 화면이 거의 안 바뀐다: AI에게 목표를 이뤘는지 보게 한다
+            note("${describe(t)} 뒤 화면 반응을 못 봄 → AI 판단")
+            if (ai("${describe(t)} 을(를) 했는데 화면이 거의 안 바뀌었다. 목표가 이뤄졌는지 보고, 안 됐으면 이룬다.")) return
+            throw StepFailed("${describe(t)} 뒤 화면이 반응하지 않음 (끝을 확인할 글자가 없는 레시피라 반응으로만 판단)" + (lastAiFail?.let { " / AI: $it" } ?: ""))
+        }
+        val finalTo = states.firstOrNull { it.final == FinalKind.SUCCESS || it.final == FinalKind.ALREADY }
+        if (t.assume && finalTo != null && moved) return assume(t, finalTo)
+        if (progress.isNotEmpty()) {
+            current = progress.first()
+            note("${t.arriveMs}ms 안에 다른 도착 상태가 안 보여 진행 상태 ${name(current)}로 봄")
+            return
+        }
+        if (last is Recognizer.Result.Known) {
+            if (selfLoop && !moved) note("참고: ${describe(t)} 뒤 화면이 그대로임")
+            return enter(last.state, "확정 전이지만 시간이 다 돼 그 상태로")
+        }
+        note("[${t.id}] 뒤 화면을 알아보지 못함: ${resultText(last)}, 지금 ${ScreenPrint.of(snap).name}")
+        if (tryAny()) return
+        if (ai("${describe(t)} 뒤 레시피가 모르는 화면이 나왔다 (예상: ${to.joinToString { name(it) }}). 레시피가 아는 화면으로 가거나 목표를 직접 이룬다.")) return
+        throw StepFailed("${describe(t)} 뒤 화면을 알아보지 못함 (예상: ${to.joinToString { name(it) }}, 지금: ${ScreenPrint.of(snap).name}, ${resultText(last)})")
+    }
+
+    /** 끝 상태의 증거: 화면에 보인 요소, 또는 최근에 본 글자 */
+    private fun evidence(s: MState, snap: ScreenSnapshot): String = s.conds.seen.joinToString(", ") { sel ->
+        snap.find(sel)?.let { "보임: " + it.text.ifBlank { it.desc } } ?: recentMatch(sel, s.recentMs) ?: "?"
+    }.ifEmpty { "조건 맞음" }
+
+    private fun assume(t: Transition, f: MState) {
+        assumed = "완료 표시를 못 봤지만 ${describe(t)} 뒤 화면이 반응함"
+        note("추정 성공: $assumed")
+        current = f.path
+    }
+
+    private fun enter(s: MState, why: String) {
+        current = s.path
+        note("$why: ${name(s.path)}")
+    }
+
+    /** 진행 상태 [p]에서 다음에 할 전이가 누르기면 그 요소 (보이면 그 상태에 온 것) */
+    private fun probe(p: String): Selector? =
+        ((planner.next(p, passed, exclude, failedAt) as? Planner.Next.Run)?.t?.action as? Action.Tap)?.target
+
+    /** 반응: 누른 요소가 사라졌거나, 화면 지문이 바뀜 */
+    private fun reacted(t: Transition, before: ScreenSnapshot, after: ScreenSnapshot): Boolean {
+        val tap = t.action as? Action.Tap
+        if (tap != null && before.find(tap.target) != null && after.find(tap.target) == null) return true
+        return !ScreenPrint.of(before).sameScreen(ScreenPrint.of(after))
+    }
+
+    /** 화면이 확정될 때까지 인식. 모르면 `@any`를 해 보고, 그래도 모르면 실패 */
+    private suspend fun recognizeOrFail(expected: List<String>, timeoutMs: Long, what: String): String {
+        repeat(2) { attempt ->
+            stab.reset()
+            var deadline = System.currentTimeMillis() + timeoutMs
+            var last: Recognizer.Result = Recognizer.Result.Unknown
+            while (System.currentTimeMillis() <= deadline) {
+                deadline += waitIfPaused()
+                val r = recognize(snapshot(), expected)
+                last = r
+                val ok = stab.feed(r, System.currentTimeMillis())
+                if (ok is Recognizer.Result.Known) {
+                    note("$what: ${name(ok.state.path)}")
+                    return ok.state.path
+                }
+                delay(POLL_MS)
+            }
+            note("$what 알아보지 못함: ${resultText(last)}")
+            if (attempt == 0 && !tryAny()) {
+                if (ai("$what 을(를) 레시피가 모른다. 레시피가 아는 화면으로 가거나 목표를 직접 이룬다.")) return current
+                throw StepFailed("$what 알아보지 못함 (${resultText(last)}, 지금 ${ScreenPrint.of(ScreenReader.snapshot(service)).name})")
+            }
+        }
+        throw StepFailed("$what 알아보지 못함 (@any 전이 뒤에도)")
+    }
+
+    /** 모르는 상태에서 `@any` 전이 (명세 4.3): 누를 요소가 지금 보이는 것 하나 */
+    private suspend fun tryAny(): Boolean {
+        val snap = ScreenReader.snapshot(service)
+        val t = m.transitions.firstOrNull { t ->
+            Machine.ANY in t.from && t.id !in exclude && (t.id to current) !in failedAt &&
+                (t.action as? Action.Tap)?.target?.let { snap.find(it) != null } != false
+        } ?: return false
+        note("@any 전이 시도: [${t.id}] ${describe(t)}")
+        if (++executed > m.limit("maxTransitions")) throw StepFailed("전이를 ${m.limit("maxTransitions")}번 넘게 실행함 (갇힘)")
+        val n = (uses[t.id] ?: 0) + 1
+        if (n > m.limit("sameTransition")) {
+            exclude += t.id
+            return false
+        }
+        uses[t.id] = n
+        if (!act(t)) {
+            failedAt += t.id to current
+            fails[t.id] = (fails[t.id] ?: 0) + 1
+            return false
+        }
+        for (x in t.then) then(x)
+        delay(t.settleMs)
+        val to = t.to.orEmpty()
+        current = recognizeOrFailOnce(to, t.arriveMs) ?: current
+        return true
+    }
+
+    private suspend fun recognizeOrFailOnce(expected: List<String>, timeoutMs: Long): String? {
+        stab.reset()
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() <= deadline) {
+            val ok = stab.feed(recognize(snapshot(), expected), System.currentTimeMillis())
+            if (ok is Recognizer.Result.Known) return ok.state.path.also { note("인식: ${name(it)}") }
+            delay(POLL_MS)
+        }
+        return null
+    }
+
+    private fun recognize(snap: ScreenSnapshot, expected: List<String>): Recognizer.Result =
+        rec.recognize(ScreenView.of(snap), expected, finals = passed >= planner.milestones.size) { sel, ms -> recentMatch(sel, ms) != null }
+
+    /** 화면을 읽고 기록 (본 글자, 사용자 전환, 화면 이력·맴돎) */
+    private fun snapshot(): ScreenSnapshot {
+        val snap = ScreenReader.snapshot(service)
+        remember(snap)
+        checkUserLeft(snap.foregroundPackage)
+        track(snap)
+        return snap
+    }
+
+    private fun name(path: String) = if (path == Machine.START || path == Machine.ANY) path else "'$path'"
+
+    private fun resultText(r: Recognizer.Result) = when (r) {
+        is Recognizer.Result.Known -> "인식 ${r.state.path}"
+        is Recognizer.Result.Ambiguous -> "애매함: " + r.states.joinToString(", ") { it.path }
+        Recognizer.Result.Unknown -> "아는 상태 아님"
+    }
+
+    private fun failedText() =
+        if (failedAt.isEmpty() && exclude.isEmpty()) "" else " (못 쓴 전이: " + (failedAt.map { "${it.first}@${it.second}" } + exclude).joinToString(", ") + ")"
+
+    private fun label(s: Selector) = s.textAny.firstOrNull() ?: s.textContains.firstOrNull() ?: s.resourceId?.substringAfter(":id/") ?: s.className ?: "?"
+
+    private fun describe(t: Transition): String = when (val a = t.action) {
+        is Action.Tap -> "'${label(a.target)}' 누르기"
+        is Action.Launch -> "앱 실행 ${a.packageName}"
+        is Action.Open -> "링크 열기"
+        Action.Back -> "뒤로"
+        Action.Home -> "홈"
+        is Action.Scroll -> "넘기기"
+        is Action.Wait -> "${a.ms}ms 기다림"
+    }
+
+    // ── AI (명세 5.4) ──
+
+    private var lastAiFail: String? = null
+
+    /** takeover가 고른 상태와 되돌린 이정표 수 */
+    private var handoff: Pair<String, Int>? = null
+
+    private fun noPathSituation(goal: Set<String>): String {
+        val ms = planner.milestones.getOrNull(passed)
+        val what = ms?.let { "다음 할 일은 ${describe(it)} (${it.from.joinToString { f -> name(f) }} 화면에서)" } ?: "남은 것은 끝 상태(${goal.joinToString { name(it) }})를 보는 것"
+        return "지금 상태는 ${name(current)}. $what 인데 레시피의 길로는 갈 수 없다" + failedText() +
+            ". 그 요소가 있는 화면으로 가거나 목표를 직접 이룬다. 레시피의 요소 글자는 녹화 때 것이라 지금은 다를 수 있다(개수·날짜 등)."
+    }
+
+    /** AI에게 줄 레시피 흐름: 이정표마다 했음/지금/남음 */
+    private fun flowText(): String = buildString {
+        planner.milestones.forEachIndexed { k, t ->
+            append(k + 1).append(". ").append(describe(t)).append(" (").append(
+                when {
+                    k < passed -> "했음"
+                    k == passed -> "지금 할 차례"
+                    else -> "남음"
+                }
+            ).append(")\n")
+        }
+        append("레시피가 아는 화면: ").append(m.allStates.filter { !it.isProgress }.joinToString { it.path })
+    }
+
+    /**
+     * AI가 목표를 보고 직접 누르며 간다(목표 복구와 같은 엔진). 상태 머신이 이어받을 수 있는 상태(거기서 목표로 가는 길이 있음)에 오면 멈추고,
+     * 끝 상태에 닿으면 끝. 이어받으면 true. 실행당 [Machine.limit] aiRuns번까지
+     */
+    private suspend fun ai(situation: String): Boolean {
+        val r = RecipeRunner.recovery ?: return false
+        if (aiRuns >= m.limit("aiRuns")) {
+            lastAiFail = "이번 실행에서 AI를 이미 ${aiRuns}번 부름"
+            note("AI: $lastAiFail")
+            return false
+        }
+        aiRuns++
+        val start = current
+        val trace = mutableListOf<TraceStep>()
+        var reachedFinal: String? = null
+        handoff = null
+        val ms = planner.milestones.getOrNull(passed)?.takeIf { (it.id to current) in failedAt }
+        // 끝을 확인할 글자가 없는 레시피(조건 없는 끝 상태)는 AI가 "다 됐다"고 판단해 끝낼 수 있다 (명세 3.6 AI 판단)
+        val bare = m.allStates.firstOrNull { it.final == FinalKind.SUCCESS && it.isProgress }
+        val ctx = GoalContext(
+            service = service,
+            recipe = Recipe(m.id, m.name, m.goal, emptyList(), m.notify, m.ai),
+            situation = situation,
+            verify = m.allStates.firstOrNull { it.final == FinalKind.SUCCESS }?.conds?.seen?.firstOrNull(),
+            flow = flowText(),
+            resume = emptyList(),
+            note = ::note,
+            checkpoint = {
+                waitIfPaused()
+                checkUserLeft(ScreenReader.snapshot(service).foregroundPackage)
+            },
+            screenshot = ::captureScreenshot,
+            reached = reached@{
+                val snap = ScreenReader.snapshot(service)
+                remember(snap)
+                // AI가 움직인 뒤에는 이정표를 다 안 지났어도 끝 상태를 본다 (AI가 이정표 일을 대신 했을 수 있다)
+                val k = rec.recognize(ScreenView.of(snap), finals = trace.isNotEmpty() || passed >= planner.milestones.size) { sel, ms2 -> recentMatch(sel, ms2) != null }
+                val f = (k as? Recognizer.Result.Known)?.state?.takeIf { it.final != null } ?: return@reached null
+                reachedFinal = f.path
+                "끝 상태 ${name(f.path)}: " + evidence(f, snap)
+            },
+            moved = { _, _, _ -> },
+            expectedPackage = expectedPackage,
+            takeover = { snap, moved -> takeoverAt(snap, moved, start) },
+            acted = { b, a, af -> trace += TraceStep(seenOf(b, if (trace.isEmpty()) start else null), a, seenOf(af, null)) },
+            allowDone = bare != null,
+        )
+        note("AI 부름 (${aiRuns}/${m.limit("aiRuns")}): $situation")
+        val out = try {
+            r.reachGoal(ctx)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: StepFailed) {
+            throw e
+        } catch (e: Exception) {
+            SrLog.e(TAG, "[$runId] AI 중 오류", e)
+            GoalOutcome.Failed("AI 오류: ${e.javaClass.simpleName}: ${e.message}")
+        }
+        note("AI 결과: ${out.message}")
+        when (out) {
+            is GoalOutcome.Reached -> {
+                if (reachedFinal == null && bare != null) {
+                    assumed = "AI 판단: 목표를 이뤘다고 봄 (끝을 확인할 글자가 없는 레시피)"
+                    note(assumed!!)
+                    traces += trace.toList() to ms
+                    current = bare.path
+                    return true
+                }
+                val f = reachedFinal ?: return false.also { lastAiFail = "AI가 끝났다고 했지만 끝 상태를 확인하지 못함" }
+                traces += trace.toList() to ms
+                current = f
+                return true
+            }
+            is GoalOutcome.Resume -> {
+                val (state, p) = handoff ?: return false.also { lastAiFail = "이어받을 상태를 잃음" }
+                if (p < passed) note("이정표를 ${p + 1}번째로 되돌림 (앞 이정표의 화면으로 돌아옴)")
+                passed = p
+                traces += trace.toList() to ms
+                current = state
+                // AI가 같은 자리에서 다시 막히지 않게: 그 상태에서 실패했던 전이는 다시 해 볼 수 있다 (화면이 바뀌었을 수 있음)
+                failedAt.removeAll { it.second == state && state != start }
+                return true
+            }
+            is GoalOutcome.Failed -> {
+                lastAiFail = out.message
+                return false
+            }
+        }
+    }
+
+    /** AI가 본 화면에서 상태 머신이 이어받을 수 있으면 그 이유 (명세 5.4) */
+    private fun takeoverAt(snap: ScreenSnapshot, moved: Boolean, start: String): String? {
+        val k = rec.recognize(ScreenView.of(snap), finals = false) as? Recognizer.Result.Known ?: return null
+        val s = k.state.path
+        if (!moved && s == start) return null
+        // AI가 지금 이정표의 일을 대신 해서 그 도착 상태에 옴 (바뀐 버튼 글자를 누름 등) → 그 이정표는 지난 것으로
+        val cur = planner.milestones.getOrNull(passed)
+        val p0 = if (moved && cur != null && cur.to.orEmpty().any { Machine.within(s, it) } && !planner.isAt(s, cur.from)) passed + 1 else passed
+        if (planner.next(s, p0, exclude, failedAt).let { it is Planner.Next.Run || it is Planner.Next.Finished }) {
+            handoff = s to p0
+            return "상태 머신이 ${name(s)}에서 이어받음" + if (p0 > passed) " (AI가 이정표 ${describe(cur!!)}를 대신 함)" else ""
+        }
+        // 뒤 이정표의 요소가 보임: 그 이정표로 (v2 목표 복구의 "요소가 보이면 복귀"와 같음).
+        // 화면 구조가 같아 상태로는 못 가르는 곳(YouTube 재생목록 화면 = 내 페이지)에서 AI가 앞 일을 대신 했을 때
+        if (moved) for (p in passed + 1 until planner.milestones.size) {
+            val mk = planner.milestones[p]
+            val tap = mk.action as? Action.Tap ?: continue
+            val from = mk.from.firstOrNull { it != Machine.START && it != Machine.ANY } ?: continue
+            if ((mk.id to from) !in failedAt && snap.find(tap.target) != null) {
+                handoff = from to p
+                return "뒤 이정표 ${describe(mk)}의 요소가 보임"
+            }
+        }
+        // 앞 이정표의 출발 화면으로 돌아옴 (동의 뒤 '출석체크하기'가 다시 보임): 그 이정표부터 다시
+        if (moved) for (p in passed - 1 downTo 0) {
+            val mk = planner.milestones[p]
+            if (planner.isAt(s, mk.from) && (mk.id to s) !in failedAt) {
+                handoff = s to p
+                return "앞 이정표 ${describe(mk)}의 화면 ${name(s)}으로 돌아옴"
+            }
+        }
+        return null
+    }
+
+    private fun seenOf(snap: ScreenSnapshot, fallback: String?): SeenScreen {
+        val v = ScreenView.of(snap)
+        val k = (rec.recognize(v, finals = true) as? Recognizer.Result.Known)?.state?.path
+        val state = k ?: fallback?.takeIf { it != Machine.START }
+        return SeenScreen(state, v, ScreenPrint.of(snap).name)
+    }
+
+    // ── 배우기 (명세 5.5) ──
+
+    /** 확실한 방문: 예상한 도착 상태가 인식됨. sig가 있는 상태만 센다 */
+    private fun visit(s: MState, snap: ScreenSnapshot) {
+        if (s.sig == null) return
+        visits.getOrPut(s.path) { mutableListOf() } += SigFeatures.of(ScreenView.of(snap), m.id)
+    }
+
+    override fun afterSuccess() {
+        var mm = m
+        val changes = mutableListOf<String>()
+        for ((trace, ms) in traces) {
+            val r = Learner.learnPath(mm, trace, m.id, ms)
+            mm = r.machine
+            changes += r.changes
+        }
+        val learnedPath = mm != m
+        if (learnedPath && !AiSettings.load(service.applicationContext).autoImprove) {
+            note("레시피 자동 개선 꺼짐: AI가 찾은 길을 저장하지 않음 (${changes.joinToString("; ")})")
+            mm = m
+        }
+        mm = Learner.stats(mm, uses, fails, SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date()))
+        mm = Learner.sigs(mm, visits)
+        if (changes.isNotEmpty()) note("배운 것: " + changes.joinToString("; "))
+        if (visits.isNotEmpty()) note("화면 특징을 센 상태: " + visits.keys.joinToString { name(it) })
+        val file = src.file
+        if (!src.isV3 || file == null) {
+            note("v3 레시피 파일이 아니라(" + (if (file == null) "내장" else "v2 파일, 실행할 때만 바꿈") + ") 배운 것·사용 기록을 저장하지 않음")
+            return
+        }
+        RecipeRepository.saveMachine(file, mm).fold(
+            onSuccess = {
+                note("레시피에 저장 (사용 기록" + (if (learnedPath) ", AI가 찾은 길" else "") + (if (visits.isNotEmpty()) ", 화면 특징" else "") + ")")
+                if (learnedPath) Notifier.info(service.applicationContext, "레시피를 고쳤습니다: ${m.name}", changes.joinToString("\n"))
+            },
+            onFailure = {
+                SrLog.e(TAG, "[$runId] 레시피 저장 실패", it)
+                note("레시피 저장 실패: ${it.message}")
+                Notifier.info(service.applicationContext, "레시피 저장 실패: ${m.name}", it.message ?: it.javaClass.simpleName)
+            },
+        )
+    }
+
+    companion object {
+        /** 앱 실행·링크 열기는 첫 화면까지 오래 걸릴 수 있다 (v2 기본과 같음) */
+        private const val LAUNCH_MS = 15_000L
+    }
+}

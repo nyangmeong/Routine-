@@ -463,7 +463,7 @@ class MainActivity : ComponentActivity() {
                         .clickable {
                             if (wasDragged()) return@clickable
                             if (sel != null) selection = if (picked) sel - r.id else sel + r.id
-                            else startActivity(RecipeActivity.intent(this@MainActivity, r.id))
+                            else startActivity(if (r.machine != null) MachineActivity.intent(this@MainActivity, r.id) else RecipeActivity.intent(this@MainActivity, r.id))
                         }
                         .padding(horizontal = 12.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -471,7 +471,7 @@ class MainActivity : ComponentActivity() {
                     if (sel != null) Checkbox(checked = picked, onCheckedChange = { selection = if (it) sel + r.id else sel - r.id })
                     Column(Modifier.weight(1f)) {
                         Text(r.name, style = MaterialTheme.typography.titleMedium)
-                        Text("${r.steps.size}단계 · ${r.id}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text((r.machine?.let { "상태 머신 · 전이 ${it.transitions.size}개" } ?: "${r.steps.size}단계") + " · ${r.id}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     if (sel == null) FilledTonalIconButton(onClick = { runRecipe(r) }) {
                         Icon(Icons.Filled.PlayArrow, contentDescription = "실행")

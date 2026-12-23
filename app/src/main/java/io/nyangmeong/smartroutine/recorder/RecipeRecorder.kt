@@ -8,8 +8,10 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import io.nyangmeong.smartroutine.SrLog
 import io.nyangmeong.smartroutine.entry.ShortcutPublisher
-import io.nyangmeong.smartroutine.recipe.RecipeParser
+import io.nyangmeong.smartroutine.recipe.MachineJson
 import io.nyangmeong.smartroutine.recipe.RecipeRepository
+import io.nyangmeong.smartroutine.recipe.RecordToV3
+import io.nyangmeong.smartroutine.recipe.ScreenView
 import io.nyangmeong.smartroutine.recipe.Selector
 import io.nyangmeong.smartroutine.runner.Notifier
 import io.nyangmeong.smartroutine.runner.RecipeRunner
@@ -21,19 +23,18 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import org.json.JSONArray
-import org.json.JSONObject
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
 /**
- * 녹화 모드: 사용자가 직접 한 번 하면 그대로 레시피(JSON)를 만든다.
+ * 녹화 모드: 사용자가 직접 한 번 하면 그대로 레시피를 만든다. 저장은 v3 상태 머신 ([RecordToV3], 명세 10장).
  *
- * - 앱이 앞으로 오면 → launch 단계
- * - 무언가를 누르면(TYPE_VIEW_CLICKED) → 누른 요소의 글자/설명/id로 tap 단계. 누르기 전에 스크롤했으면 scroll=true
- * - 마지막으로 누른 뒤 새로 나타난 글자(잠깐 뜨는 완료 팝업 등) → 맨 끝 verify(recentMs) 후보
+ * - 앱이 앞으로 오면 → launch 전이
+ * - 무언가를 누르면(TYPE_VIEW_CLICKED) → 누른 요소의 글자/설명/id로 tap 전이. 누르기 직전 화면이 출발 상태, 다음 동작 직전 화면이 도착 상태.
+ *   누르기 전에 스크롤했으면 scrollToFind
+ * - 마지막으로 누른 뒤 새로 나타난 글자(잠깐 뜨는 완료 팝업 등) → 끝 상태(recentMs) 후보
  * - 누르기 기록 없이 화면이 바뀌면 무엇을 눌렀는지 화면 아래 카드로 묻는다. YouTube는 ⋮ 메뉴 항목과 ← 버튼이
  *   클릭 이벤트를 보내지 않는다. 후보는 바뀌기 전 화면에서 사라진 버튼들
  * - 휴대폰 뒤로가기(제스처·버튼)는 접근성 이벤트가 없다 (키를 받으려면 모든 키 입력을 보는 권한이 필요해 쓰지 않음).
@@ -58,10 +59,12 @@ class RecipeRecorder(private val service: RoutineAccessibilityService) {
 
     private sealed class Rec {
         data class Launch(val pkg: String) : Rec()
-        data class Tap(val target: JSONObject, val scroll: Boolean, val note: String?, val desc: String, val screen: JSONObject?) : Rec()
+        data class Tap(val target: Selector, val scroll: Boolean, val note: String?, val desc: String, val before: RecordToV3.Screen?) : Rec()
         /** 휴대폰 뒤로가기 (카드에서 고름) */
-        data object Back : Rec()
+        data class Back(val before: RecordToV3.Screen?) : Rec()
     }
+
+    private fun recScreen(snap: ScreenSnapshot) = RecordToV3.Screen(ScreenView.of(snap), ScreenPrint.of(snap).hint().name)
 
     @Volatile
     var active = false
@@ -90,6 +93,8 @@ class RecipeRecorder(private val service: RoutineAccessibilityService) {
 
     /** 팝업이 처음 보였을 때의 누르기 수. 닫힐 때 그대로면 팝업 안 누르기가 기록 안 된 것 */
     private var tapsAtPopup = -1
+    /** 버튼이 제대로 보였던 마지막 팝업 화면. 닫히는 애니메이션 중에는 팝업 안이 비어 읽혀서 후보를 여기서 만든다 */
+    private var popupSnap: ScreenSnapshot? = null
 
     /** 녹화 중 화면에서 본 글자 → 처음 본 시각 */
     private val firstSeen = HashMap<String, Long>()
@@ -115,6 +120,7 @@ class RecipeRecorder(private val service: RoutineAccessibilityService) {
             lastRecordAt = 0L
             asking = false
             tapsAtPopup = -1
+            popupSnap = null
             startedAt = System.currentTimeMillis()
             ignoredPackages = buildIgnoredPackages()
         }
@@ -159,16 +165,19 @@ class RecipeRecorder(private val service: RoutineAccessibilityService) {
             Notifier.info(service, "녹화 저장 안 됨", "기록된 동작이 없습니다. 앱을 열고 눌러 본 뒤 ✓를 누르세요.")
             return null
         }
-        val id = json.getString("id")
+        val id = json.id
         return try {
-            RecipeParser.parse(json.toString(), "녹화 $id") // 저장 전에 형식 검증
+            val text = MachineJson.write(json)
+            MachineJson.parse(text, "녹화 $id") // 저장 전에 다시 읽히는지 검증
+            val warns = MachineJson.check(json)
+            if (warns.isNotEmpty()) SrLog.w(TAG, "녹화 레시피 경고: $warns")
             val dir = RecipeRepository.userRecipeDir(service) ?: error("외부 저장소를 쓸 수 없음")
             if (!dir.exists()) dir.mkdirs()
             val f = File(dir, "$id.json")
-            f.writeText(json.toString(2))
-            SrLog.i(TAG, "녹화 저장: ${f.absolutePath}\n${json.toString(2)}")
+            f.writeText(text)
+            SrLog.i(TAG, "녹화 저장(v3): ${f.absolutePath}\n$text")
             ShortcutPublisher.publish(service, RecipeRepository.loadAll(service).recipes)
-            Notifier.info(service, "녹화 저장: ${json.getString("name")}", "$summary\n${f.absolutePath}")
+            Notifier.info(service, "녹화 저장: ${json.name}", "$summary\n${f.absolutePath}")
             f
         } catch (e: Exception) {
             SrLog.e(TAG, "녹화 저장 실패", e)
@@ -225,7 +234,7 @@ class RecipeRecorder(private val service: RoutineAccessibilityService) {
         if (pkg != currentPkg) onAppShown(pkg)
         val node = event.source
         val (selector, note, desc) = selectorFor(node, event)
-        val target = selector.toJson()
+        var target = selector
         synchronized(lock) {
             // 누르기 직전 화면: 누른 시각보다 먼저 다 읽은 것 중 마지막. 0.4초마다 읽으므로 그냥 마지막 것을 쓰면
             // 누른 뒤 화면(탭이 이미 바뀜)이 섞일 수 있다. 앞 누르기 뒤로 읽은 게 없으면(너무 빨리 누름) 모름
@@ -239,12 +248,12 @@ class RecipeRecorder(private val service: RoutineAccessibilityService) {
                 val r = Rect().also { node.getBoundsInScreen(it) }
                 val matches = snap.findAll(selector)
                 val idx = matches.indexOfFirst { r.contains(it.bounds.centerX(), it.bounds.centerY()) }
-                if (idx > 0) target.put("index", idx)
+                if (idx > 0) target = target.copy(index = idx)
             }
             // 누르기 직전 화면 (0.4초마다 읽어 둔 것). 누른 뒤 화면은 이미 바뀌었을 수 있다(탭 선택 등)
-            val screen = snap?.takeIf { it.foregroundPackage == pkg }?.let { ScreenPrint.of(it).hint() }
-            steps += Rec.Tap(target, scrolledSinceTap, note, desc, screen?.toJson())
-            SrLog.i(TAG, "기록: tap $target scroll=$scrolledSinceTap ${note ?: ""} ($desc) 화면=${screen?.name}")
+            val screen = snap?.takeIf { it.foregroundPackage == pkg }?.let(::recScreen)
+            steps += Rec.Tap(target, scrolledSinceTap, note, desc, screen)
+            SrLog.i(TAG, "기록: tap ${target.toJson()} scroll=$scrolledSinceTap ${note ?: ""} ($desc) 화면=${screen?.name}")
             scrolledSinceTap = false
             lastTapAt = System.currentTimeMillis()
         }
@@ -311,11 +320,16 @@ class RecipeRecorder(private val service: RoutineAccessibilityService) {
             }
         }
         if (snap.popup && tapsAtPopup < 0) tapsAtPopup = tapCount
+        if (snap.popup && popupButtons(snap).isNotEmpty()) popupSnap = snap
         if (prev == null || prev.foregroundPackage != pkg || asking) return
         // 팝업이 닫힘: 안에서 누른 게 기록되지 않았으면 시간과 상관없이 묻는다 (⋮ 누르고 금방 항목을 누르는 경우)
         val popupClosed = prev.popup && !snap.popup
         val popupUnrecorded = popupClosed && tapsAtPopup == tapCount
-        if (popupClosed) tapsAtPopup = -1
+        val shownPopup = popupSnap.takeIf { popupClosed }
+        if (popupClosed) {
+            tapsAtPopup = -1
+            popupSnap = null
+        }
         if (popupClosed && !popupUnrecorded) return
         if (!popupUnrecorded && System.currentTimeMillis() - lastRecordAt < QUIET_MS) return
         val before = ScreenPrint.of(prev)
@@ -325,11 +339,14 @@ class RecipeRecorder(private val service: RoutineAccessibilityService) {
         if (!changed) return
         // 바로 앞 화면 말고 그 전에 본 화면으로 돌아왔거나 팝업이 닫혔으면 뒤로가기였을 수 있다
         val backLike = popupClosed || visitedScreens.toList().dropLast(1).any { it.sameScreen(after.hint()) }
-        val items = (if (backLike) listOf(BACK_CHOICE) else emptyList()) + vanishedButtons(prev, snap)
+        // 팝업이 닫혔으면 팝업에 있던 항목 전부(닫힌 뒤 화면에 같은 글자가 있어도: 재생목록의 '셔플' 버튼 등)
+        val buttons = shownPopup?.let { popupButtons(it) }?.takeIf { it.isNotEmpty() } ?: vanishedButtons(prev, snap)
+        val items = (if (backLike) listOf(BACK_CHOICE) else emptyList()) + buttons
         SrLog.i(TAG, "누르기 기록 없이 화면이 바뀜: ${before.name} → ${after.name}, 후보 $items")
         if (items.isEmpty()) return
         val at = steps.size
-        val screen = before.hint()
+        // 팝업 안에서 누른 것이면 팝업이 출발 화면
+        val screen = recScreen(shownPopup ?: prev)
         asking = true
         val q = "방금 무엇을 눌렀나요?\n(이 앱은 누른 것을 알려 주지 않아요: ${before.name} → ${after.name})"
         service.overlay.ask(q, items, "아무것도 안 누름 (저절로 바뀜)") { picked ->
@@ -340,17 +357,17 @@ class RecipeRecorder(private val service: RoutineAccessibilityService) {
                     return@synchronized
                 }
                 if (picked == BACK_CHOICE) {
-                    steps.add(at.coerceAtMost(steps.size), Rec.Back)
+                    steps.add(at.coerceAtMost(steps.size), Rec.Back(screen))
                     tapCount++
                     lastRecordAt = System.currentTimeMillis()
                     SrLog.i(TAG, "기록(직접 고름): 뒤로 (화면 ${screen.name})")
                     return@synchronized
                 }
-                val target = Selector(textAny = listOf(picked)).toJson()
-                steps.add(at.coerceAtMost(steps.size), Rec.Tap(target, false, ASKED_NOTE, "'$picked'", screen.toJson()))
+                val target = Selector(textAny = listOf(picked))
+                steps.add(at.coerceAtMost(steps.size), Rec.Tap(target, false, ASKED_NOTE, "'$picked'", screen))
                 tapCount++
                 lastRecordAt = System.currentTimeMillis()
-                SrLog.i(TAG, "기록(직접 고름): tap $target 화면=${screen.name}")
+                SrLog.i(TAG, "기록(직접 고름): tap '$picked' 화면=${screen.name}")
             }
         }
     }
@@ -360,20 +377,27 @@ class RecipeRecorder(private val service: RoutineAccessibilityService) {
      * 위쪽부터, 8개까지
      */
     private fun vanishedButtons(before: ScreenSnapshot, after: ScreenSnapshot): List<String> {
+        val now = after.elements.flatMap { listOf(it.text.trim(), it.desc.trim()) }.toSet()
+        return activeButtons(before, now)
+    }
+
+    /** 팝업(활성 창)의 이름 있는 버튼들, 위쪽부터 8개까지 */
+    private fun popupButtons(snap: ScreenSnapshot): List<String> = activeButtons(snap, emptySet())
+
+    private fun activeButtons(before: ScreenSnapshot, exclude: Set<String>): List<String> {
         val win = before.elements.firstOrNull()?.node?.windowId ?: return emptyList()
         val els = before.elements.filter { it.node.windowId == win }
-        val now = after.elements.flatMap { listOf(it.text.trim(), it.desc.trim()) }.toSet()
         return els.filter { it.clickable }.mapNotNull { e ->
             val name = e.text.trim().ifEmpty { e.desc.trim() }.ifEmpty {
                 els.firstOrNull { o -> o !== e && e.bounds.contains(o.bounds) && (o.text.isNotBlank() || o.desc.isNotBlank()) }
                     ?.let { o -> o.text.trim().ifEmpty { o.desc.trim() } }.orEmpty()
             }
-            name.takeIf { it.isNotEmpty() && it !in now }?.let { e.bounds.top to it }
+            name.takeIf { it.isNotEmpty() && it !in exclude }?.let { e.bounds.top to it }
         }.sortedBy { it.first }.map { it.second }.distinct().take(8)
     }
 
-    /** 녹화 결과 → 레시피 JSON. 단계가 없으면 null */
-    private fun buildJson(): Pair<JSONObject, String>? {
+    /** 녹화 결과 → v3 레시피. 누르기가 없으면 null */
+    private fun buildJson(): Pair<io.nyangmeong.smartroutine.recipe.Machine, String>? {
         val taps = steps.count { it is Rec.Tap }
         if (taps == 0) return null
         // 마지막에 연 앱만 남기고, 누르기 없이 지나간 앱(런처에서 잠깐 거친 앱 등)은 뺀다
@@ -382,50 +406,28 @@ class RecipeRecorder(private val service: RoutineAccessibilityService) {
         val id = "rec_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(now)
         val firstPkg = (cleaned.firstOrNull { it is Rec.Launch } as? Rec.Launch)?.pkg
         val appName = firstPkg?.let { appLabel(it) } ?: "앱"
-        val arr = JSONArray()
         var first = true
-        for (s in cleaned) {
-            when (s) {
-                is Rec.Launch -> arr.put(JSONObject().apply {
-                    put("action", "launch")
-                    put("package", s.pkg)
-                    put("timeoutMs", 15000)
-                    if (!first) put("fresh", false)
-                })
-                is Rec.Tap -> arr.put(JSONObject().apply {
-                    put("action", "tap")
-                    put("target", s.target)
-                    if (s.scroll) put("scroll", true)
-                    put("timeoutMs", 15000)
-                    put("settleMs", 1500)
-                    s.note?.let { put("_note", it) }
-                    s.screen?.let { put("screen", it) }
-                })
-                Rec.Back -> arr.put(JSONObject().put("action", "back").put("_note", "녹화 때 휴대폰 뒤로가기 (직접 고름)"))
+        val recSteps = cleaned.map { s ->
+            val st = when (s) {
+                is Rec.Launch -> RecordToV3.Step(RecordToV3.Act.Launch(s.pkg, fresh = first), null)
+                is Rec.Tap -> RecordToV3.Step(RecordToV3.Act.Tap(s.target, s.scroll, s.note), s.before)
+                is Rec.Back -> RecordToV3.Step(RecordToV3.Act.Back, s.before)
             }
             first = false
+            st
         }
         // 직접 고른 누르기로 끝났으면 언제 눌렀는지 정확히 모르므로 확인 글자를 고르지 않는다 (메뉴 항목이 잡힌 적 있음)
         val endsWithAsked = (cleaned.lastOrNull() as? Rec.Tap)?.note == ASKED_NOTE
         val verify = if (endsWithAsked) null else verifyCandidate()
-        if (verify != null) {
-            arr.put(JSONObject().apply {
-                put("action", "verify")
-                put("target", JSONObject().put("textContains", verify.take(20)))
-                put("timeoutMs", 6000)
-                put("recentMs", 20000)
-                put("_note", "녹화 때 마지막으로 누른 뒤 나타난 글자: $verify")
-            })
-        }
-        val json = JSONObject().apply {
-            put("id", id)
-            put("name", "녹화 ${SimpleDateFormat("MM-dd HH:mm", Locale.KOREA).format(now)} ($appName)")
-            put("goal", "녹화로 만든 레시피: $appName 에서 " +
-                cleaned.filter { it !is Rec.Launch }.joinToString(" → ") { if (it is Rec.Tap) it.desc else "뒤로" } + " 순서로 누른다")
-            put("steps", arr)
-        }
-        val summary = "${arr.length()}단계 (누르기 $taps" + (if (verify != null) ", 확인: '${verify.take(20)}'" else ", 확인 단계 없음") + ")"
-        return json to summary
+        val end = lastSnapshot?.takeIf { it.foregroundPackage == currentPkg }?.let(::recScreen)
+        val goal = "녹화로 만든 레시피: $appName 에서 " +
+            cleaned.filter { it !is Rec.Launch }.joinToString(" → ") { if (it is Rec.Tap) it.desc else "뒤로" } + " 순서로 누른다"
+        val r = RecordToV3.build(id, "녹화 ${SimpleDateFormat("MM-dd HH:mm", Locale.KOREA).format(now)} ($appName)", goal, recSteps, end, verify)
+        r.notes.forEach { SrLog.i(TAG, "녹화 → v3: $it") }
+        val m = r.machine
+        val summary = "상태 ${m.allStates.size}개 · 전이 ${m.transitions.size}개 (누르기 $taps" +
+            (if (verify != null) ", 확인: '${verify.take(20)}'" else ", 확인 글자 없음: 끝은 추정") + ")"
+        return m to summary
     }
 
     /** 마지막으로 누른 뒤 [VERIFY_WINDOW_MS] 안에 처음 나타난 글자 중 가장 먼저, 같으면 더 긴 것 */

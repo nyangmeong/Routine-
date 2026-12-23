@@ -74,23 +74,7 @@ data class ScreenSnapshot(
     fun mainScrollable(): UiElement? = elements.filter { it.scrollable }
         .maxWithOrNull(compareBy<UiElement>({ it.bounds.width().toLong() * it.bounds.height() }, { it.index }))
 
-    private fun matches(e: UiElement, s: Selector): Boolean {
-        if (s.textAny.isNotEmpty()) {
-            val t = e.text.trim()
-            val d = e.desc.trim()
-            if (s.textAny.none { want -> want.trim().let { it == t || it == d } }) return false
-        }
-        if (s.textContains.isNotEmpty()) {
-            if (s.textContains.none { e.text.contains(it) || e.desc.contains(it) }) return false
-        }
-        if (s.resourceId != null) {
-            val ok = if (s.resourceId.contains(":id/")) e.resourceId == s.resourceId
-            else e.resourceId.endsWith(":id/${s.resourceId}") || e.resourceId == s.resourceId
-            if (!ok) return false
-        }
-        if (s.className != null && !e.className.endsWith(s.className)) return false
-        return true
-    }
+    private fun matches(e: UiElement, s: Selector): Boolean = s.matches(e.text, e.desc, e.resourceId, e.className)
 }
 
 object ScreenReader {

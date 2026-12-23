@@ -6,6 +6,7 @@ import io.nyangmeong.smartroutine.entry.ShortcutPublisher
 import io.nyangmeong.smartroutine.runner.RunStorage
 import java.io.File
 import java.io.IOException
+import org.json.JSONObject
 
 /**
  * 레시피를 두 곳에서 읽는다.
@@ -32,6 +33,17 @@ object RecipeRepository {
 
     data class LoadResult(val recipes: List<Recipe>, val errors: List<String>, val hidden: List<String> = emptyList())
 
+    /**
+     * v2·v3 어느 형식이든 읽는다. v3면 [Recipe.machine]에 상태 머신을 담고 단계는 비운다.
+     * 형식이 틀리면 [RecipeFormatException]
+     */
+    fun parseAny(json: String, source: String): Recipe {
+        val o = try { JSONObject(json) } catch (e: Exception) { throw RecipeFormatException("$source: JSON이 아님 (${e.message})", e) }
+        if (!MachineJson.isV3(o)) return RecipeParser.parse(json, source)
+        val m = MachineJson.parse(o, source)
+        return Recipe(m.id, m.name, m.goal, emptyList(), m.notify, m.ai, machine = m)
+    }
+
     fun userRecipeDir(context: Context): File? =
         context.getExternalFilesDir(null)?.let { File(it, "recipes") }
 
@@ -49,7 +61,7 @@ object RecipeRepository {
         for (name in assetFiles) {
             try {
                 val json = context.assets.open("$ASSET_DIR/$name").bufferedReader().use { it.readText() }
-                val r = RecipeParser.parse(json, "assets/$name")
+                val r = parseAny(json, "assets/$name")
                 byId[r.id] = r
             } catch (e: Exception) {
                 SrLog.e(TAG, "내장 레시피 로드 실패: $name", e)
@@ -64,7 +76,7 @@ object RecipeRepository {
             if (!dir.exists() && !dir.mkdirs()) SrLog.w(TAG, "사용자 레시피 폴더 생성 실패: $dir")
             dir.listFiles { f -> f.isFile && f.name.endsWith(".json") }?.sortedBy { it.name }?.forEach { f ->
                 try {
-                    val r = RecipeParser.parse(f.readText(), f.name)
+                    val r = parseAny(f.readText(), f.name)
                     if (byId.containsKey(r.id)) SrLog.i(TAG, "사용자 레시피가 내장 레시피를 덮어씀: ${r.id}")
                     byId[r.id] = r
                 } catch (e: Exception) {
@@ -85,26 +97,64 @@ object RecipeRepository {
 
     fun find(context: Context, id: String): Recipe? = loadAll(context).recipes.find { it.id == id }
 
-    /** 레시피 원본 JSON과, 사용자 폴더 파일이면 그 파일 (내장 레시피면 null). 사용자 폴더가 내장본보다 우선 */
+    /**
+     * 레시피 JSON과, 사용자 폴더 파일이면 그 파일 (내장 레시피면 null). 사용자 폴더가 내장본보다 우선.
+     * [json]은 화면 참조를 펼친 형태(RecipeJson.read)라 단계마다 screen 객체가 있다
+     */
     data class Source(val json: String, val userFile: File?)
 
     fun source(context: Context, id: String): Source? {
         userRecipeDir(context)?.listFiles { f -> f.isFile && f.name.endsWith(".json") }?.forEach { f ->
             val json = runCatching { f.readText() }.getOrNull() ?: return@forEach
-            if (runCatching { RecipeParser.parse(json, f.name).id }.getOrNull() == id) return Source(json, f)
+            if (runCatching { parseAny(json, f.name).id }.getOrNull() == id) return Source(RecipeJson.read(json).toString(), f)
         }
         val names = runCatching { context.assets.list(ASSET_DIR) }.getOrNull().orEmpty().filter { it.endsWith(".json") }
         for (name in names) {
             val json = runCatching { context.assets.open("$ASSET_DIR/$name").bufferedReader().use { it.readText() } }.getOrNull() ?: continue
-            if (runCatching { RecipeParser.parse(json, name).id }.getOrNull() == id) return Source(json, null)
+            if (runCatching { parseAny(json, name).id }.getOrNull() == id) return Source(RecipeJson.read(json).toString(), null)
         }
         return null
+    }
+
+    /** 상태 머신으로 실행할 레시피와 그 출처. [file]이 있고 [isV3]일 때만 배운 것을 파일에 저장한다 */
+    class MachineSource(val machine: Machine, val notes: List<String>, val file: File?, val isV3: Boolean)
+
+    /**
+     * 상태 머신(v3)으로 실행할 레시피. v3 파일이면 그대로, v2면 바꿔서 (파일은 그대로 둠).
+     * 사용자 폴더가 내장본보다 우선. 없거나 숨긴 레시피면 null, 형식이 틀리면 [RecipeFormatException]
+     */
+    fun machine(context: Context, id: String): MachineSource? {
+        if (id in hidden(context)) return null
+        fun of(json: String, name: String, file: File?): MachineSource? {
+            val o = runCatching { JSONObject(json) }.getOrNull() ?: return null
+            if (o.optString("id") != id) return null
+            if (MachineJson.isV3(o)) return MachineSource(MachineJson.parse(o, name), emptyList(), file, true)
+            val r = V2ToV3.convert(o)
+            return MachineSource(r.machine, r.notes, file, false)
+        }
+        userRecipeDir(context)?.listFiles { f -> f.isFile && f.name.endsWith(".json") }?.sortedBy { it.name }?.forEach { f ->
+            runCatching { f.readText() }.getOrNull()?.let { of(it, f.name, f) }?.let { return it }
+        }
+        val names = runCatching { context.assets.list(ASSET_DIR) }.getOrNull().orEmpty().filter { it.endsWith(".json") }
+        for (name in names) {
+            val json = runCatching { context.assets.open("$ASSET_DIR/$name").bufferedReader().use { it.readText() } }.getOrNull() ?: continue
+            of(json, name, null)?.let { return it }
+        }
+        return null
+    }
+
+    /** 실행이 배운 것을 v3 파일에 쓴다 (백업 없음: 명세 5.5 사용 기록과 같은 기준) */
+    fun saveMachine(file: File, m: Machine): Result<Unit> = runCatching {
+        val text = MachineJson.write(m)
+        MachineJson.parse(text, file.name) // 다시 읽히는지 확인하고 쓴다
+        file.writeText(text)
+        SrLog.i(TAG, "saveMachine: ${m.id} → ${file.name}")
     }
 
     fun isBuiltIn(context: Context, id: String): Boolean {
         val names = runCatching { context.assets.list(ASSET_DIR) }.getOrNull().orEmpty().filter { it.endsWith(".json") }
         return names.any { name ->
-            runCatching { RecipeParser.parse(context.assets.open("$ASSET_DIR/$name").bufferedReader().use { it.readText() }, name).id }.getOrNull() == id
+            runCatching { parseAny(context.assets.open("$ASSET_DIR/$name").bufferedReader().use { it.readText() }, name).id }.getOrNull() == id
         }
     }
 
@@ -114,14 +164,14 @@ object RecipeRepository {
      * [backup]이 false면 백업 없이 덮어쓴다 (편집 화면의 자동 저장: 편집을 시작할 때 한 번만 백업)
      */
     fun save(context: Context, id: String, json: String, backup: Boolean = true): File {
-        val parsed = RecipeParser.parse(json, "저장할 레시피 $id")
+        val parsed = parseAny(json, "저장할 레시피 $id")
         require(parsed.id == id) { "레시피 id를 바꿀 수 없음 ($id → ${parsed.id})" }
         val dir = userRecipeDir(context) ?: throw IOException("외부 저장소를 쓸 수 없음")
         dir.mkdirs()
         val existing = source(context, id)?.userFile
         if (backup) existing?.let { backup(dir, id, it) }
         val file = existing ?: File(dir, "$id.json")
-        file.writeText(json)
+        file.writeText(RecipeJson.write(JSONObject(json)))
         setHidden(context, id, false)
         SrLog.i(TAG, "save: $id → ${file.absolutePath}")
         ShortcutPublisher.publish(context, loadAll(context).recipes)
@@ -178,11 +228,6 @@ object RecipeRepository {
     fun hidden(context: Context): Set<String> =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getStringSet(KEY_HIDDEN, emptySet()).orEmpty()
 
-    fun unhideAll(context: Context) {
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().remove(KEY_HIDDEN).apply()
-        SrLog.i(TAG, "숨긴 내장 레시피 모두 다시 보이기")
-    }
-
     fun unhide(context: Context, id: String) {
         setHidden(context, id, false)
         SrLog.i(TAG, "숨긴 내장 레시피 다시 보이기: $id")
@@ -205,7 +250,7 @@ object RecipeRepository {
     /**
      * 휴지통·이전 버전에 보일 백업 하나. [deleted] = 같은 id의 레시피가 지금 없음(지운 레시피)
      */
-    data class Backup(val file: File, val id: String, val name: String, val steps: Int, val at: Long, val deleted: Boolean)
+    data class Backup(val file: File, val id: String, val name: String, val steps: Int, val at: Long, val deleted: Boolean, val v3: Boolean = false)
 
     /** recipes/backup/의 백업들 (새것부터). 읽을 수 없는 파일은 건너뛰고 로그 */
     fun listBackups(context: Context): List<Backup> {
@@ -215,7 +260,9 @@ object RecipeRepository {
             runCatching {
                 val o = org.json.JSONObject(f.readText())
                 val id = o.getString("id")
-                Backup(f, id, o.optString("name", id), o.optJSONArray("steps")?.length() ?: 0, f.lastModified(), id !in live)
+                val v3 = MachineJson.isV3(o)
+                val n = (if (v3) o.optJSONArray("transitions") else o.optJSONArray("steps"))?.length() ?: 0
+                Backup(f, id, o.optString("name", id), n, f.lastModified(), id !in live, v3)
             }.onFailure { SrLog.w(TAG, "백업 읽기 실패: ${f.name} — ${it.message}") }.getOrNull()
         }.sortedByDescending { it.at }
     }
@@ -226,7 +273,7 @@ object RecipeRepository {
      */
     fun restoreBackup(context: Context, file: File): String {
         val json = file.readText()
-        val r = RecipeParser.parse(json, file.name)
+        val r = parseAny(json, file.name)
         save(context, r.id, json)
         if (!file.delete()) SrLog.w(TAG, "되살린 백업을 지우지 못함: ${file.name}")
         SrLog.i(TAG, "백업 되살림: ${file.name} → ${r.id}")

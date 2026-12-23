@@ -91,6 +91,13 @@ class GoalContext(
     val expectedPackage: String? = null,
     /** AI가 "다 됐다"고 답해 끝낼 수 있는지 (검증할 글자가 없을 때. 지금은 안 씀: 나중에 설명만 있는 레시피용) */
     val allowDone: Boolean = false,
+    /**
+     * 상태 머신(v3)이 이어받을 수 있는지: 화면마다 부르고, 문구를 돌려주면 AI를 멈추고 [GoalOutcome.Resume](index -1)로 끝낸다.
+     * [moved] = AI가 한 번이라도 행동했는지
+     */
+    val takeover: ((snap: ScreenSnapshot, moved: Boolean) -> String?)? = null,
+    /** AI의 행동 하나 (누름: 글자, 뒤로: "back") 와 전·후 화면. 상태 머신이 찾은 길을 배울 때 쓴다 */
+    val acted: (before: ScreenSnapshot, action: String, after: ScreenSnapshot) -> Unit = { _, _, _ -> },
 )
 
 /**
@@ -127,19 +134,9 @@ interface StepRecovery {
  *   AI 복구는 한 실행에 [MAX_RECOVERIES]번까지 (AI 복구 안에도 시간 제한과 맴돎 감지가 있음)
  */
 object RecipeRunner {
-    private const val TAG = "Runner"
-    private const val POLL_MS = 300L
-    private const val MAX_SCROLLS = 12
-    private const val LEAVE_GRACE_MS = 2_000L
+    private const val TAG = RunBase.TAG
     private const val MAX_PAUSE_MS = 10 * 60_000L
     private const val MAX_RECOVERIES = 3
-
-    /** 녹화 때와 다른 화면이면 이만큼 찾아보고, 화면이 [STABLE_MS] 동안 그대로면 복구로 넘긴다 */
-    private const val EARLY_GIVE_UP_MS = 5_000L
-    private const val STABLE_MS = 2_000L
-
-    /** 이 패키지가 앞에 와도 "사용자가 다른 앱으로 갔다"로 보지 않는다 (알림창 내리기, 우리 앱 토스트/알림) */
-    private val IGNORED_FOREGROUND = setOf("com.android.systemui", "io.nyangmeong.smartroutine")
 
     private val running = AtomicBoolean(false)
 
@@ -153,7 +150,8 @@ object RecipeRunner {
     private var job: Job? = null
 
     @Volatile
-    private var stopReason: String? = null
+    internal var stopReason: String? = null
+        private set
 
     @Volatile
     private var currentService: RoutineAccessibilityService? = null
@@ -193,32 +191,50 @@ object RecipeRunner {
         return true
     }
 
-    /** 실행을 시작한다. 이미 실행 중이면 false. */
+    /**
+     * 레시피를 실행한다. 이미 실행 중이면 false.
+     * v3 파일([Recipe.machine])이면 상태 머신으로(배운 것을 그 파일에 저장하도록 파일과 함께), v2면 단계 실행
+     */
     fun start(service: RoutineAccessibilityService, recipe: Recipe, source: String): Boolean {
+        recipe.machine?.let { m ->
+            val src = RecipeRepository.machine(service, recipe.id)?.takeIf { it.isV3 }
+                ?: RecipeRepository.MachineSource(m, emptyList(), null, true).also { SrLog.w(TAG, "start: '${m.id}' v3 파일을 다시 찾지 못해 저장 없이 실행") }
+            return start(service, src, source)
+        }
+        return launch(service, recipe.id, recipe.name, "${recipe.steps.size}단계", source) { Execution(service, recipe, source) }
+    }
+
+    /** 상태 머신(v3)을 실행한다. 이미 실행 중이면 false. */
+    fun start(service: RoutineAccessibilityService, src: RecipeRepository.MachineSource, source: String): Boolean =
+        launch(service, src.machine.id, src.machine.name, "상태 ${src.machine.allStates.size}개, 전이 ${src.machine.transitions.size}개", source) {
+            MachineExecution(service, src, source)
+        }
+
+    private fun launch(service: RoutineAccessibilityService, id: String, name: String, size: String, source: String, make: () -> RunBase): Boolean {
         if (service.recorder.active) {
-            SrLog.w(TAG, "start: 녹화 중이라 '${recipe.id}' 요청 무시 (source=$source)")
+            SrLog.w(TAG, "start: 녹화 중이라 '$id' 요청 무시 (source=$source)")
             return false
         }
         if (!running.compareAndSet(false, true)) {
-            SrLog.w(TAG, "start: 이미 실행 중이라 '${recipe.id}' 요청 무시 (source=$source)")
+            SrLog.w(TAG, "start: 이미 실행 중이라 '$id' 요청 무시 (source=$source)")
             return false
         }
-        SrLog.i(TAG, "start: '${recipe.id}' (${recipe.steps.size}단계), source=$source")
+        SrLog.i(TAG, "start: '$id' ($size), source=$source")
         stopReason = null
         paused = false
         currentService = service
         job = service.scope.launch {
             try {
-                Notifier.running(service.applicationContext, recipe.name)
+                Notifier.running(service.applicationContext, name)
                 if (AppSettings.load(service).showOverlay) {
                     service.overlay.show(
                         onTogglePause = { togglePause("화면 팝업 ‖/▶") ?: false },
                         onStop = { stop("화면 팝업 ✕") },
                     )
                 }
-                val pauseWatch = launch { watchPause(recipe.id) }
+                val pauseWatch = launch { watchPause(id) }
                 try {
-                    Execution(service, recipe, source).run()
+                    make().run()
                 } finally {
                     pauseWatch.cancel()
                 }
@@ -254,32 +270,30 @@ object RecipeRunner {
         }
     }
 
-    private enum class Outcome(val label: String) { SUCCESS("성공"), FAILED("실패"), STOPPED("중단") }
-
-    private open class StepFailed(message: String) : Exception(message)
-
     /** 목표 복구가 레시피의 [index]번째 맨 위 단계로 돌아가거나(복귀), 끝으로 건너뛸 때 (index = 단계 수) */
     private class JumpTo(val index: Int) : Exception("${index + 1}단계로")
 
-    /** 사용자가 폰을 쓰기 시작해서 멈춘 경우. 실패와 구분해서 알린다. */
-    private class Interrupted(message: String) : StepFailed(message)
-
     private class Execution(
-        val service: RoutineAccessibilityService,
+        service: RoutineAccessibilityService,
         val recipe: Recipe,
-        val source: String,
-    ) {
-        val startedAt = System.currentTimeMillis()
-        val ts = RunStorage.timestamp()
-        val log = StringBuilder()
-        var lastScreenshotAt = 0L
+        source: String,
+    ) : RunBase(service, recipe.id, recipe.name, recipe.notify, source) {
+        override fun intro() = note("목표: ${recipe.goal}")
 
-        /** 마지막으로 실행한 앱. 이 앱이 아닌 앱이 계속 앞에 있으면 사용자가 폰을 쓰는 것으로 보고 멈춘다 */
-        var expectedPackage: String? = null
-        var awaySince = 0L
+        override suspend fun body(): String {
+            executeAll(recipe.steps, prefix = "", path = emptyList())
+            return "완료 (${recipe.steps.size}단계, ${elapsedSec()}초" + (if (recoveries > 0) ", AI 복구 ${recoveries}회" else "") + ")"
+        }
 
-        /** 실행 중에 화면에서 본 글자 → 마지막으로 본 시각. 금방 사라진 팝업을 확인할 때 쓴다 */
-        val seenTexts = HashMap<String, Long>()
+        override fun afterSuccess() {
+            saveScreens() // 레시피 파일이 개선으로 바뀌기(단계가 늘 수 있음) 전에 이번 실행의 단계 위치로
+            saveImprovements()
+            noteGraph()
+        }
+
+        override fun afterFailure() {
+            if (improvements.size + pending.size > 0) note("실행이 실패해서 AI가 찾은 것 ${improvements.size + pending.size}개는 레시피에 저장하지 않음")
+        }
 
         /** AI 복구로 알게 된 것. 실행이 성공하면 레시피에 저장한다 */
         val improvements = mutableListOf<Improvement>()
@@ -290,9 +304,6 @@ object RecipeRunner {
          */
         val pending = mutableListOf<Improvement>()
         var recoveries = 0
-
-        /** 이번 실행에서 본 화면들과 바뀐 순서 (루프 찾기, 실행 로그) */
-        val screens = ScreenTracker()
 
         /**
          * 단계마다(조건 블록 안 포함) 실제로 본 화면: 누르기는 누르기 직전, 확인은 확인을 시작할 때.
@@ -305,82 +316,6 @@ object RecipeRunner {
 
         /** 목표 복구에서 AI가 누르며 본 이동 (전 화면, 누른 글자, 뒤 화면). 배운 블록의 단계 화면이 된다 */
         val moves = mutableListOf<Triple<ScreenHint, String, ScreenHint>>()
-
-        /** 일시정지로 쉰 시간 합계 (경과 시간에서 뺀다) */
-        var pausedTotal = 0L
-        val timeFmt = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
-
-        fun note(msg: String) {
-            SrLog.d(TAG, "[${recipe.id}] $msg")
-            log.append(timeFmt.format(Date())).append("  ").append(msg).append('\n')
-        }
-
-        suspend fun run() {
-            note("실행 시작: ${recipe.name} (source=$source)")
-            note("목표: ${recipe.goal}")
-            var success = false
-            var message: String
-            try {
-                if (!service.canReadScreen) {
-                    throw StepFailed(
-                        "시스템이 화면 읽기 권한을 주지 않음 (capabilities=${service.capabilities}). " +
-                            "접근성 설정에서 SmartRoutine을 껐다 켜 보세요."
-                    )
-                }
-                executeAll(recipe.steps, prefix = "", path = emptyList())
-                success = true
-                message = "완료 (${recipe.steps.size}단계, ${elapsedSec()}초" + (if (recoveries > 0) ", AI 복구 ${recoveries}회" else "") + ")"
-                saveScreens() // 레시피 파일이 개선으로 바뀌기(단계가 늘 수 있음) 전에 이번 실행의 단계 위치로
-                saveImprovements()
-                noteGraph()
-            } catch (e: CancellationException) {
-                message = "중단됨: " + (stopReason ?: "접근성 서비스가 꺼졌을 수 있음")
-                note(message)
-                withContext(NonCancellable) { finish(Outcome.STOPPED, message) }
-                throw e
-            } catch (e: Interrupted) {
-                message = "중단됨: ${e.message}"
-                note(message)
-                finish(Outcome.STOPPED, message)
-                return
-            } catch (e: StepFailed) {
-                message = e.message ?: "실패"
-            } catch (e: Exception) {
-                SrLog.e(TAG, "[${recipe.id}] 예기치 못한 오류", e)
-                message = "예기치 못한 오류: ${e.javaClass.simpleName}: ${e.message}"
-            }
-            if (!success) {
-                if (improvements.size + pending.size > 0) note("실행이 실패해서 AI가 찾은 것 ${improvements.size + pending.size}개는 레시피에 저장하지 않음")
-                note("실패: $message")
-                note("── 실패 시점 화면 ──\n" + ScreenReader.snapshot(service).toDumpText())
-            }
-            finish(if (success) Outcome.SUCCESS else Outcome.FAILED, message)
-        }
-
-        private suspend fun finish(outcome: Outcome, message: String) {
-            val success = outcome == Outcome.SUCCESS
-            note("화면 이력 (${screens.transitions}번 바뀜): ${screens.summary()}")
-            note("결과: ${outcome.label} — $message")
-            service.overlay.hide() // 결과 스크린샷에 팝업이 찍히지 않게
-            delay(300)
-            val ctx = service.applicationContext
-            val base = "${ts}_${recipe.id}"
-            val png = captureScreenshot()?.let { RunStorage.saveShot(ctx, "runs", "$base.jpg", it) }
-            val txt = RunStorage.saveText(ctx, "runs", "$base.txt", log.toString())
-            RunStorage.pruneRuns(ctx)
-            val files = listOfNotNull(txt?.name, png?.name).joinToString(", ")
-            RunStorage.saveLast(ctx, RunStorage.LastResult(recipe.id, success, message, System.currentTimeMillis(), files))
-            val settings = AppSettings.load(ctx)
-            val template = when (outcome) {
-                Outcome.SUCCESS -> recipe.notify.success ?: settings.successText
-                Outcome.FAILED -> recipe.notify.fail ?: settings.failText
-                Outcome.STOPPED -> recipe.notify.stopped ?: settings.stoppedText
-            }
-            val title = AppSettings.render(template, recipe.name, recipe.id, elapsedSec(), message)
-            note("결과 알림: '$title'")
-            Notifier.runResult(ctx, success, title, message)
-            SrLog.i(TAG, "[${recipe.id}] 종료: success=$success, $message, files=[$files]")
-        }
 
         /** AI가 고친 단계 뒤의 단계가 정상으로 진행됐으니 AI 결과가 맞았다고 본다 */
         private fun confirmPending() {
@@ -443,28 +378,6 @@ object RecipeRunner {
             note("상태 머신: 화면 ${g.nodes.size}개, 이동 ${g.edges.size}개" +
                 if (opt.changes.isNotEmpty()) " → 경로 최적화로 ${opt.removed}단계 줄일 수 있음 (편집 화면)" else "")
         }.onFailure { note("상태 머신 계산 실패: ${it.message}") }
-
-        /** [pkg] 앱이 앞으로 올 때까지 기다린다 (앱 실행·링크 열기 뒤) */
-        private suspend fun awaitForeground(pkg: String, timeoutMs: Long, label: String) {
-            var deadline = System.currentTimeMillis() + timeoutMs
-            while (true) {
-                deadline += waitIfPaused()
-                val snap = ScreenReader.snapshot(service)
-                val fg = snap.foregroundPackage
-                if (fg == pkg) {
-                    track(snap)
-                    break
-                }
-                if (System.currentTimeMillis() > deadline) {
-                    throw StepFailed("$label: ${timeoutMs}ms 안에 앱이 앞으로 오지 않음 (현재 화면: $fg)")
-                }
-                delay(POLL_MS)
-            }
-            note("앱이 화면에 올라옴")
-            expectedPackage = pkg
-            awaySince = 0L
-            delay(500) // 첫 화면 그리기 여유
-        }
 
         private suspend fun executeAll(steps: List<Step>, prefix: String, path: List<Int>) {
             var i = 0
@@ -638,149 +551,6 @@ object RecipeRunner {
             }
         }
 
-        /**
-         * 요소가 나타날 때까지 [timeoutMs] 동안 반복해서 찾는다.
-         * scroll=true면 못 찾을 때마다 아래로 넘긴다. 넘겨도 화면이 그대로면 끝에 닿은 것으로 보고 멈춘다.
-         */
-        /** 마지막 [findWithRetry]가 녹화 때와 다른 화면이라 일찍 그만뒀으면 그 화면 이름 */
-        private var wrongScreen: String? = null
-
-        private suspend fun findWithRetry(selector: Selector, timeoutMs: Long, scroll: Boolean, expected: ScreenHint? = null): UiElement? {
-            wrongScreen = null
-            val findStart = System.currentTimeMillis()
-            var deadline = findStart + timeoutMs
-            var lastPrint: ScreenPrint? = null
-            var changedAt = findStart
-            var scrolls = 0
-            var reachedEnd = false
-            var triedSwipe = false
-            var lastSignature: String? = null
-            var justScrolled = false
-            while (true) {
-                deadline += waitIfPaused()
-                val snap = ScreenReader.snapshot(service)
-                remember(snap)
-                checkUserLeft(snap.foregroundPackage)
-                track(snap, justScrolled)
-                justScrolled = false
-                snap.find(selector)?.let { return it }
-
-                // 녹화 때와 다른 화면(액티비티·제목·선택된 탭이 다름)이 2초 넘게 그대로면 남은 시간을 기다리지 않고 복구로 넘긴다.
-                // 스크롤로 찾는 중에는 끝에 닿을 때까지 기다린다
-                if (expected != null && (!scroll || reachedEnd)) {
-                    val p = ScreenPrint.of(snap)
-                    val now = System.currentTimeMillis()
-                    if (lastPrint?.sameScreen(p) != true) changedAt = now
-                    lastPrint = p
-                    if (now - findStart >= EARLY_GIVE_UP_MS && now - changedAt >= STABLE_MS && !p.matches(expected)) {
-                        note("녹화 때 화면(${expected.name})이 아니고 그대로임: 지금 ${p.name} → 기다리지 않고 복구로")
-                        wrongScreen = p.name
-                        return null
-                    }
-                }
-
-                if (System.currentTimeMillis() > deadline) {
-                    note("못 찾음: $selector (현재 화면 ${snap.foregroundPackage}, 요소 ${snap.elements.size}개)")
-                    return null
-                }
-
-                if (scroll && !reachedEnd && scrolls < MAX_SCROLLS) {
-                    val signature = snap.meaningful().joinToString("|") { it.text + it.desc }
-                    if (signature == lastSignature && !triedSwipe) {
-                        // 접근성 스크롤이 true를 돌려줘도 화면이 안 바뀌는 앱이 있다. 끝으로 판단하기 전에 스와이프로 한 번 더 시도한다.
-                        note("스크롤해도 화면이 그대로라 스와이프로 다시 시도")
-                        triedSwipe = true
-                        service.scroll(null, forward = true)
-                        scrolls++
-                        justScrolled = true
-                        delay(600)
-                        continue
-                    } else if (signature == lastSignature) {
-                        reachedEnd = true
-                        note("스크롤 끝에 도달")
-                    } else {
-                        lastSignature = signature
-                        service.scroll(snap.mainScrollable(), forward = true)
-                        scrolls++
-                        justScrolled = true
-                        delay(600)
-                        continue
-                    }
-                }
-                delay(POLL_MS)
-            }
-        }
-
-        /**
-         * 일시정지 중이면 풀릴 때까지 기다리고, 쉰 시간(ms)을 돌려준다 (부르는 쪽은 제한 시간을 그만큼 늘린다).
-         * 쉬는 동안 사용자가 다른 앱을 썼을 수 있으므로, 재개할 때 실행하던 앱을 다시 앞으로 가져온다.
-         */
-        private suspend fun waitIfPaused(): Long {
-            if (!paused) return 0
-            val from = System.currentTimeMillis()
-            note("일시정지")
-            while (paused) delay(200)
-            val rested = System.currentTimeMillis() - from
-            pausedTotal += rested
-            awaySince = 0L
-            note("재개 (${rested / 1000}초 쉼)")
-            val pkg = expectedPackage ?: return rested
-            val fg = ScreenReader.snapshot(service).foregroundPackage
-            if (fg != pkg && fg !in IGNORED_FOREGROUND) {
-                note("다른 앱($fg)이 앞에 있어 $pkg 을(를) 다시 앞으로 가져옴")
-                service.launchApp(pkg, fresh = false)
-                val until = System.currentTimeMillis() + 5_000
-                while (System.currentTimeMillis() < until && ScreenReader.snapshot(service).foregroundPackage != pkg) delay(POLL_MS)
-                delay(800)
-            }
-            return System.currentTimeMillis() - from
-        }
-
-        /**
-         * 화면 지문으로 화면이 바뀌었는지 보고 로그에 남긴다. 같은 화면들을 3번 넘게 되풀이하면 갇힌 것으로 보고 실패.
-         * (레시피는 앞으로만 가므로 정상 실행에서 A→B→A→B→A→B는 나오지 않는다)
-         */
-        private fun track(snap: ScreenSnapshot, scrolled: Boolean = false) {
-            if (snap.foregroundPackage == null || snap.foregroundPackage in IGNORED_FOREGROUND) return
-            val (prev, now) = screens.observe(snap, scrolled) ?: return
-            note("화면: ${prev?.let { "S${it.no}" } ?: "시작"} → ${now.label}")
-            screens.loop()?.let { cycle ->
-                throw StepFailed("같은 화면을 계속 오가며 갇힘: ${cycle.joinToString(" → ") { it.label }} (3번 반복)")
-            }
-        }
-
-        private fun remember(snap: ScreenSnapshot) {
-            val now = System.currentTimeMillis()
-            for (e in snap.elements) {
-                if (e.text.isNotBlank()) seenTexts[e.text] = now
-                if (e.desc.isNotBlank()) seenTexts[e.desc] = now
-            }
-        }
-
-        /** 최근 [withinMs] 안에 화면이나 이벤트(토스트 등)에서 본 글자 중 [selector]에 맞는 것 */
-        private fun recentMatch(selector: Selector, withinMs: Long): String? {
-            val since = System.currentTimeMillis() - withinMs
-            seenTexts.entries.firstOrNull { it.value >= since && selector.matchesText(it.key) }?.let { return "화면: ${it.key}" }
-            service.eventTextsSince(since).firstOrNull { selector.matchesText(it.text) }?.let { return "이벤트(${it.pkg}): ${it.text}" }
-            return null
-        }
-
-        /** 실행한 앱이 아닌 다른 앱이 [LEAVE_GRACE_MS] 넘게 앞에 있으면 사용자가 폰을 쓰는 것으로 보고 멈춘다 */
-        private fun checkUserLeft(fg: String?) {
-            val expected = expectedPackage ?: return
-            if (fg == null || fg == expected || fg in IGNORED_FOREGROUND) {
-                awaySince = 0L
-                return
-            }
-            val now = System.currentTimeMillis()
-            if (awaySince == 0L) {
-                awaySince = now
-                note("다른 앱이 앞에 옴: $fg (계속되면 중단)")
-            } else if (now - awaySince > LEAVE_GRACE_MS) {
-                throw Interrupted("다른 앱($fg)으로 전환됨. 폰을 쓰는 중이라 멈춤")
-            }
-        }
-
         private suspend fun tryRecovery(step: Step.Tap, path: List<Int>, next: Step?): RecoveryOutcome? {
             val r = recovery ?: return null
             if (recoveries >= MAX_RECOVERIES) {
@@ -904,13 +674,5 @@ object RecipeRunner {
             confirmPending() // 목표 도착·레시피 복귀로 이미 확인됨
         }
 
-        /** 스크린샷은 시스템이 1초에 1장으로 제한하므로 간격을 맞춰서 찍는다. */
-        private suspend fun captureScreenshot(): Bitmap? {
-            val wait = 1100 - (System.currentTimeMillis() - lastScreenshotAt)
-            if (wait > 0) delay(wait)
-            return service.screenshot().also { lastScreenshotAt = System.currentTimeMillis() }
-        }
-
-        private fun elapsedSec() = (System.currentTimeMillis() - startedAt - pausedTotal) / 1000
     }
 }

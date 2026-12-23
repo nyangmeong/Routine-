@@ -83,9 +83,12 @@ import androidx.compose.ui.unit.sp
 import io.nyangmeong.smartroutine.SrLog
 import io.nyangmeong.smartroutine.ai.AiSettings
 import io.nyangmeong.smartroutine.recipe.AiMode
+import io.nyangmeong.smartroutine.recipe.RecipeJson
 import io.nyangmeong.smartroutine.recipe.RecipeParser
 import io.nyangmeong.smartroutine.recipe.RecipeRepository
+import io.nyangmeong.smartroutine.recipe.MachineJson
 import io.nyangmeong.smartroutine.recipe.StateGraph
+import io.nyangmeong.smartroutine.recipe.V2ToV3
 import io.nyangmeong.smartroutine.recipe.Step
 import io.nyangmeong.smartroutine.runner.RecipeRunner
 import io.nyangmeong.smartroutine.service.RoutineAccessibilityService
@@ -223,7 +226,6 @@ class RecipeActivity : ComponentActivity() {
             if (fail.isNotBlank()) put("fail", fail.trim())
             if (stopped.isNotBlank()) put("stopped", stopped.trim())
         })
-        o.remove("maxRunSec") // 예전 전체 제한 시간 (없앰)
         o.put("steps", JSONArray().apply { items.forEach { put(it.obj) } })
         return o
     }
@@ -274,10 +276,34 @@ class RecipeActivity : ComponentActivity() {
         }
     }
 
+    /**
+     * v2 → v3 상태 머신 파일로 바꾼다 (명세 8장). 지금 파일은 backup/에 남아 휴지통·이전 버전에서 되살릴 수 있다.
+     * 바꾼 뒤에는 상태 머신 편집 화면으로
+     */
+    private fun convertToMachine() {
+        if (pending && !saveNow()) {
+            toast("저장되지 않아 바꿀 수 없습니다: $saveError")
+            return
+        }
+        try {
+            val src = RecipeRepository.source(this, id) ?: error("레시피 파일을 찾지 못함")
+            val r = V2ToV3.convert(JSONObject(src.json))
+            RecipeRepository.save(this, id, MachineJson.write(r.machine), backup = true)
+            pending = false
+            SrLog.i(TAG, "상태 머신으로 바꿈: $id (상태 ${r.machine.allStates.size}, 전이 ${r.machine.transitions.size}) ${r.notes}")
+            toast("상태 머신으로 바꿨습니다" + if (r.notes.isNotEmpty()) "\n" + r.notes.joinToString("\n") else "")
+            startActivity(MachineActivity.intent(this, id))
+            finish()
+        } catch (e: Exception) {
+            SrLog.e(TAG, "상태 머신으로 바꾸기 실패: $id", e)
+            toast("바꾸기 실패: ${e.message}")
+        }
+    }
+
     private fun revert() {
         try {
             RecipeRepository.save(this, id, original, backup = false)
-            loadFrom(JSONObject(original))
+            loadFrom(RecipeJson.read(original))
             version++
             pending = false
             saveError = null
@@ -325,6 +351,7 @@ class RecipeActivity : ComponentActivity() {
         var menu by remember { mutableStateOf(false) }
         var confirmDelete by remember { mutableStateOf(false) }
         var confirmRevert by remember { mutableStateOf(false) }
+        var confirmConvert by remember { mutableStateOf(false) }
         var settingsOpen by remember { mutableStateOf(false) }
         val snackbar = remember { SnackbarHostState() }
 
@@ -357,6 +384,7 @@ class RecipeActivity : ComponentActivity() {
                                     startActivity(TrashActivity.intent(this@RecipeActivity, id))
                                 })
                                 AppMenuItem("편집 전으로 되돌리기", enabled = savedOnce, onClick = { menu = false; confirmRevert = true })
+                                AppMenuItem("상태 머신으로 바꾸기", onClick = { menu = false; confirmConvert = true })
                                 AppMenuItem(
                                     "삭제",
                                     color = MaterialTheme.colorScheme.error,
@@ -410,6 +438,19 @@ class RecipeActivity : ComponentActivity() {
             onDismissRequest = { settingsOpen = false; if (pending) saveNow() },
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         ) { SettingsSheet() }
+
+        if (confirmConvert) AlertDialog(
+            onDismissRequest = { confirmConvert = false },
+            title = { Text("상태 머신으로 바꾸기") },
+            text = {
+                Text(
+                    "단계 목록을 상태 머신(v3) 파일로 바꿉니다. 실행이 성공하면 쓴 길·화면 특징·AI가 찾은 길을 이 파일에 저장합니다. " +
+                        "지금 파일은 이전 버전으로 남아 되살릴 수 있습니다. 확인 단계 뒤의 단계(홈·스크린샷)는 상태 머신에 자리가 없어 빠집니다."
+                )
+            },
+            confirmButton = { TextButton(onClick = { confirmConvert = false; convertToMachine() }) { Text("바꾸기") } },
+            dismissButton = { TextButton(onClick = { confirmConvert = false }) { Text("취소") } },
+        )
 
         if (confirmRevert) AlertDialog(
             onDismissRequest = { confirmRevert = false },
@@ -800,7 +841,7 @@ class RecipeActivity : ComponentActivity() {
 
     @Composable
     private fun JsonTab() {
-        val start = remember { currentJson().toString(2) }
+        val start = remember { RecipeJson.write(currentJson()) }
         var text by remember { mutableStateOf(start) }
         var error by remember { mutableStateOf<String?>(null) }
         // [적용] 줄은 위에 고정하고 JSON만 넘긴다 (길어도 버튼이 안 사라지게)
@@ -810,7 +851,7 @@ class RecipeActivity : ComponentActivity() {
                     try {
                         val parsed = RecipeParser.parse(text, "JSON 탭")
                         require(parsed.id == id) { "id는 바꿀 수 없음 ($id → ${parsed.id})" }
-                        loadFrom(JSONObject(text))
+                        loadFrom(RecipeJson.read(text))
                         changed()
                         if (saveNow()) {
                             error = null

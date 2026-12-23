@@ -102,7 +102,7 @@ data class ScreenPrint(
             val els = snap.elements
             val screenBottom = els.maxOfOrNull { it.bounds.bottom }?.takeIf { it > 0 } ?: 1
             // 바뀌는 부분(배지 문구, 숫자)은 빼고 (ScreenHint.normTab)
-            val selected = els.filter { it.selected }.map { ScreenHint.normTab(label(it)) }.filter { it.isNotEmpty() }.distinct().sorted().take(4)
+            val selected = els.filter { it.selected && isTabSelection(it.className) }.map { ScreenHint.normTab(label(it)) }.filter { it.isNotEmpty() }.distinct().sorted().take(4)
             val ids = els.mapNotNull { e -> e.resourceId.takeIf { it.isNotEmpty() && Selector.isStableId(it) }?.substringAfter(":id/") }.toSet()
             // 숫자가 든 글자(날짜, 개수, 시각, 가격)는 매번 바뀌므로 뺀다
             val texts = els.map(::label).filter { it.isNotEmpty() && it.length <= MAX_TEXT && it.none(Char::isDigit) }.toSet()
@@ -112,6 +112,16 @@ data class ScreenPrint(
             }?.text?.trim()?.take(40) ?: headingNextToUp(els, screenBottom)
             val headingKey = ScreenHint.normHeading(heading)
             return ScreenPrint(snap.foregroundPackage, snap.activity, snap.windowTitle, headingKey, selected, ids, texts)
+        }
+
+        /**
+         * 선택 표시가 탭의 것인지. 아이콘 하나(ImageView·ImageButton)에 붙은 선택은 켜고 끄는 버튼이다:
+         * YouTube 재생 화면의 켜진 '자막' 버튼이 탭으로 잡혀 지문이 'YouTube [자막]'이 됐다 (2026-12-23 덤프).
+         * 탭의 선택은 탭 묶음(LinearLayout 등)이나 글자(TextView)에 붙는다 (시계, 갤스, YouTube 하단 탭, HoYoLAB)
+         */
+        fun isTabSelection(className: String): Boolean {
+            val c = className.substringAfterLast('.')
+            return c != "ImageView" && c != "ImageButton" && !c.endsWith("ImageView")
         }
 
         private fun headingNextToUp(els: List<UiElement>, screenBottom: Int): String? {

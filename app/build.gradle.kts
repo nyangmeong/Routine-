@@ -55,4 +55,6 @@ dependencies {
     implementation(libs.litertlm.android)
     debugImplementation(libs.androidx.compose.ui.tooling)
     testImplementation(libs.junit)
+    // 단위 테스트에서 org.json을 실제로 쓰기 위해 (안드로이드 것은 JVM 테스트에서 비어 있음)
+    testImplementation(libs.org.json)
 }

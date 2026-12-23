@@ -15,6 +15,7 @@ import io.nyangmeong.smartroutine.service.RoutineAccessibilityService
  * 외부 실행 입구 (화면에 아무것도 안 그리는 투명 액티비티).
  *
  *   smartroutine://run/<레시피 id>   레시피 실행
+ *   smartroutine://run/<레시피 id>?engine=v3   상태 머신으로 실행 (v2 레시피는 바꿔서, 파일은 그대로. 시험용)
  *   smartroutine://dump?delay=5      N초 뒤 화면 덤프
  *   smartroutine://stop              실행 중인 레시피 중단
  *   smartroutine://pause / resume    일시정지 / 재개
@@ -83,6 +84,20 @@ class RunRecipeActivity : Activity() {
                     fail("레시피 id 없음", "형식: smartroutine://run/<레시피 id>")
                     return
                 }
+                if (uri.getQueryParameter("engine") == "v3") {
+                    val conv = RecipeRepository.machine(this, id)
+                    if (conv == null) {
+                        fail("레시피 없음", "'$id' 레시피를 찾지 못했습니다.")
+                        return
+                    }
+                    val m = conv.machine
+                    if (!RecipeRunner.start(service, conv, source = "entry:$referrer")) {
+                        fail("이미 실행 중", "다른 레시피가 실행 중이라 '${m.name}' 요청을 건너뜁니다.")
+                        return
+                    }
+                    Toast.makeText(this, "${m.name} 실행 (상태 머신)", Toast.LENGTH_SHORT).show()
+                    return
+                }
                 val recipe = RecipeRepository.find(this, id)
                 if (recipe == null) {
                     fail("레시피 없음", "'$id' 레시피를 찾지 못했습니다.")
@@ -112,14 +127,6 @@ class RunRecipeActivity : Activity() {
                 val delay = uri.getQueryParameter("delay")?.toIntOrNull()?.coerceIn(0, 60) ?: 5
                 ScreenDumper.dumpAfter(service, delay)
                 Toast.makeText(this, "${delay}초 뒤 화면 덤프", Toast.LENGTH_SHORT).show()
-            }
-
-            "aitest" -> {
-                val backend = uri.getQueryParameter("backend") ?: "gemma"
-                val delay = uri.getQueryParameter("delay")?.toIntOrNull()?.coerceIn(0, 60) ?: 5
-                val goal = uri.getQueryParameter("goal") ?: "출석체크"
-                io.nyangmeong.smartroutine.ai.DecisionProbe.start(service, backend, delay, goal, uri.getQueryParameter("mode") ?: "text")
-                Toast.makeText(this, "${delay}초 뒤 AI 시험 ($backend)", Toast.LENGTH_SHORT).show()
             }
 
             else -> fail("잘못된 요청", "알 수 없는 명령: ${uri.host}")

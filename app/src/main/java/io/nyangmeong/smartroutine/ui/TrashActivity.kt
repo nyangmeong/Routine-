@@ -183,7 +183,7 @@ class TrashActivity : ComponentActivity() {
         Card(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(b.name, style = MaterialTheme.typography.titleSmall)
-                Text("${b.steps}단계 · ${fmt(b.at)} · ${b.id}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text((if (b.v3) "전이 ${b.steps}개" else "${b.steps}단계") + " · ${fmt(b.at)} · ${b.id}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 if (older.isNotEmpty()) Hint("그 전 백업 ${older.size}개 (${older.joinToString { fmt(it.at) }})")
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(onClick = { restore(b) }) { Text(if (b.deleted) "되살리기" else "이 버전으로") }

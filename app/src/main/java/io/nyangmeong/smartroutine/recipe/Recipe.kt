@@ -5,13 +5,12 @@ import org.json.JSONException
 import org.json.JSONObject
 
 /**
- * 레시피 = "목표" + "단계 목록".
+ * 레시피 = "목표" + "단계 목록". 파일 형식은 [RecipeJson].
  *
  * 단계는 좌표가 아니라 [Selector](텍스트/설명/id)로 화면 요소를 찾는다.
  * 그래서 해상도나 버튼 위치가 바뀌어도 같은 레시피가 동작한다.
  *
- * goal은 지금은 기록용이고, 3단계(AI 복구)에서 "요소를 못 찾았을 때
- * AI에게 넘길 목표 문장"으로 쓰인다.
+ * [goal]은 단계가 막혔을 때 AI 복구(단계 복구·목표 복구)에게 주는 목표 문장이다.
  */
 data class Recipe(
     val id: String,
@@ -22,11 +21,16 @@ data class Recipe(
     val notify: NotifyTexts = NotifyTexts(),
     /** 이 레시피의 AI 복구 방식. null이면 앱 설정값 (AiSettings.mode) */
     val ai: AiMode? = null,
+    /** v3(상태 머신) 파일이면 그 내용. 이때 [steps]는 비어 있고 실행은 상태 머신으로 ([RecipeRepository.parseAny]) */
+    val machine: Machine? = null,
 )
 
 /** AI 복구 방식. [key]는 레시피 JSON과 설정에 저장하는 값 */
 enum class AiMode(val key: String, val label: String) {
-    /** 글자 있는 화면은 로컬 먼저, 없으면(게임) 클라우드 먼저. 안 되면 다른 쪽 */
+    /**
+     * 단계 복구: 글자 있는 화면은 로컬 먼저, 없으면(게임) 클라우드 먼저.
+     * 목표 복구: 클라우드 먼저(여러 번 묻고 판단이 어려워서), 키가 없거나 오류면 로컬. 어느 쪽이든 안 되면 다른 쪽
+     */
     AUTO("auto", "자동"),
     LOCAL("local", "로컬만"),
     CLOUD("cloud", "클라우드만"),
@@ -121,6 +125,22 @@ data class Selector(
 ) {
     fun isEmpty() = textAny.isEmpty() && textContains.isEmpty() && resourceId == null && className == null
 
+    /** 요소 하나가 맞는지 ([index]는 보지 않음). 화면 읽기와 상태 인식이 같이 쓴다 */
+    fun matches(text: String, desc: String, id: String, cls: String): Boolean {
+        if (textAny.isNotEmpty()) {
+            val t = text.trim()
+            val d = desc.trim()
+            if (textAny.none { want -> want.trim().let { it == t || it == d } }) return false
+        }
+        if (textContains.isNotEmpty() && textContains.none { text.contains(it) || desc.contains(it) }) return false
+        if (resourceId != null) {
+            val ok = if (resourceId.contains(":id/")) id == resourceId else id.endsWith(":id/$resourceId") || id == resourceId
+            if (!ok) return false
+        }
+        if (className != null && !cls.endsWith(className)) return false
+        return true
+    }
+
     /**
      * 화면 요소 없이 글자 하나만으로 매치되는지. 금방 사라진 팝업/토스트 글자를 확인할 때 쓴다.
      * id나 class 조건이 있으면 글자만으로는 판단할 수 없으므로 false.
@@ -176,7 +196,7 @@ data class Selector(
 }
 
 sealed class Step {
-    /** 사람이 읽을 수 있는 단계 설명 (로그, 실행 기록, 나중에 AI 프롬프트에 사용) */
+    /** 사람이 읽을 수 있는 단계 설명 (로그, 실행 기록, AI 프롬프트의 레시피 흐름) */
     abstract val label: String
 
     /**
@@ -268,15 +288,18 @@ sealed class Step {
 
 /** 레시피 JSON 파서. 형식이 틀리면 어느 부분이 틀렸는지 담아 [RecipeFormatException]을 던진다. */
 object RecipeParser {
-    private const val DEFAULT_LAUNCH_TIMEOUT = 10_000L
-    private const val DEFAULT_FIND_TIMEOUT = 8_000L
-    private const val DEFAULT_OPTIONAL_TIMEOUT = 3_000L
-    private const val DEFAULT_SETTLE = 1_000L
-    private const val DEFAULT_UPDATE_TIMEOUT = 180_000L
+    // 기본값 (RecipeJson이 저장할 때 이 값과 같으면 뺀다)
+    const val DEFAULT_LAUNCH_TIMEOUT = 10_000L
+    const val DEFAULT_FIND_TIMEOUT = 8_000L
+    const val DEFAULT_OPTIONAL_TIMEOUT = 3_000L
+    const val DEFAULT_SETTLE = 1_000L
+    const val DEFAULT_UPDATE_TIMEOUT = 180_000L
 
     fun parse(json: String, source: String): Recipe {
         try {
-            val o = JSONObject(json)
+            val raw = JSONObject(json)
+            if (MachineJson.isV3(raw)) throw RecipeFormatException("$source: v3(상태 머신) 형식은 아직 실행할 수 없음")
+            val o = RecipeJson.expand(raw)
             val id = o.getString("id")
             val steps = o.getJSONArray("steps")
             return Recipe(
@@ -344,6 +367,9 @@ object RecipeParser {
         "screenshot" -> Step.Screenshot
         else -> throw RecipeFormatException("알 수 없는 action '$action'")
     }
+
+    /** 찾기 조건 하나 (v3 [MachineJson]도 씀) */
+    fun selector(o: JSONObject): Selector = parseSelector(o)
 
     private fun parseSelector(o: JSONObject): Selector {
         val s = Selector(

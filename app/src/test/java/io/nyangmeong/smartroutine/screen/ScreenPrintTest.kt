@@ -26,6 +26,15 @@ class ScreenPrintTest {
         assertTrue(a.sameScreen(b))
     }
 
+    @Test fun `아이콘 버튼의 선택은 탭이 아니다 (YouTube 자막 토글)`() {
+        assertFalse(ScreenPrint.isTabSelection("android.widget.ImageView"))
+        assertFalse(ScreenPrint.isTabSelection("android.widget.ImageButton"))
+        assertFalse(ScreenPrint.isTabSelection("androidx.appcompat.widget.AppCompatImageView"))
+        assertTrue(ScreenPrint.isTabSelection("android.widget.LinearLayout")) // 시계·갤스 하단 탭
+        assertTrue(ScreenPrint.isTabSelection("android.widget.TextView")) // HoYoLAB 필터, 갤스 위 탭
+        assertTrue(ScreenPrint.isTabSelection("android.widget.Button")) // YouTube '내 페이지'
+    }
+
     @Test fun `구조가 비슷해도 선택된 탭이 다르면 다른 화면 (앱 탭 vs 게임 탭)`() {
         val app = print(selected = listOf("앱", "추천"), ids = common, texts = setOf("발견", "게임", "앱"))
         val game = print(selected = listOf("게임", "추천"), ids = common, texts = setOf("발견", "게임", "앱"))

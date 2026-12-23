@@ -12,7 +12,8 @@ package io.nyangmeong.smartroutine.recipe
  * - 전이는 모두 순서대로 `route`, `by: record`, 효과는 자동 판정(4.5).
  * - 끝: 마지막 동작 뒤 새로 나타난 글자가 있으면 그 글자가 보이는 끝 상태(`recentMs`).
  *   없으면 마지막 도착 상태가 녹화에서 처음 본 상태일 때 그것을 끝 상태로 하고 마지막 전이에 `assume`,
- *   아니면(지나온 화면으로 돌아옴, 화면 모름) 조건 없는 끝 상태 `완료`.
+ *   아니면(지나온 화면으로 돌아옴, 화면 모름) 조건 없는 끝 상태 `완료`. 이것은 녹화 끝 화면의 특징을 `sig`로 가져
+ *   실행 때 끝 화면과 비교해 알아본다(안 맞으면 반응으로 추정 성공).
  */
 object RecordToV3 {
     /** 녹화한 화면: 상태 인식용 요약과 화면 지문 이름 */
@@ -20,9 +21,19 @@ object RecordToV3 {
 
     sealed class Act {
         data class Launch(val pkg: String, val fresh: Boolean) : Act()
-        /** @param tryEach 글자 없는 같은 id 요소 중 하나: 실행 때 도착할 때까지 차례로 ([Transition.tryEach]) */
-        data class Tap(val target: Selector, val scroll: Boolean, val note: String?, val tryEach: Boolean = false) : Act()
+        /**
+         * @param tryEach 글자 없는 같은 id 요소 중 하나: 실행 때 도착할 때까지 차례로 ([Transition.tryEach])
+         * @param swipe 누르기 전에 가로 목록을 넘김 ([Transition.swipeToFind]). @param long 길게 누르기
+         */
+        data class Tap(
+            val target: Selector, val scroll: Boolean, val note: String?, val tryEach: Boolean = false,
+            val swipe: Boolean = false, val long: Boolean = false,
+        ) : Act()
         data object Back : Act()
+        /** 넘기기 (카드에서 고름: 넘겨서 화면이 바뀜) */
+        data class Scroll(val dir: Action.Scroll.Dir, val within: Selector?) : Act()
+        /** 글자 넣기. @param enter 넣은 뒤 키보드 완료·검색 키 */
+        data class Input(val text: String, val into: Selector?, val enter: Boolean) : Act()
     }
 
     /** 동작 하나와 그 직전 화면 (모르면 null: 너무 빨리 누름) */
@@ -255,18 +266,21 @@ object RecordToV3 {
                 val to = if (i + 1 < steps.size) (fromStates[i + 1]?.path ?: progress().path) else endState?.path
                 val (action, extra) = when (val a = st.act) {
                     is Act.Launch -> Action.Launch(a.pkg, a.fresh) to emptyMap()
-                    is Act.Tap -> Action.Tap(a.target) to (a.note?.let { mapOf<String, Any>("_note" to it) } ?: emptyMap())
+                    is Act.Tap -> (if (a.long) Action.LongPress(a.target) else Action.Tap(a.target)) to (a.note?.let { mapOf<String, Any>("_note" to it) } ?: emptyMap())
                     Act.Back -> Action.Back to mapOf<String, Any>("_note" to "녹화 때 휴대폰 뒤로가기 (직접 고름)")
+                    is Act.Scroll -> Action.Scroll(a.dir, a.within) to mapOf<String, Any>("_note" to "녹화 때 넘겨서 화면이 바뀜 (직접 고름)")
+                    is Act.Input -> Action.Input(a.text, a.into, a.enter) to emptyMap()
                 }
                 transitions += Transition(
                     id = "t${i + 1}",
                     from = listOf(from),
                     action = action,
                     to = to?.let { listOf(it) },
-                    timeoutMs = if (action is Action.Back) Transition.DEFAULT_TIMEOUT else TIMEOUT_MS,
+                    timeoutMs = if (action is Action.Back || action is Action.Scroll) Transition.DEFAULT_TIMEOUT else TIMEOUT_MS,
                     scrollToFind = (st.act as? Act.Tap)?.scroll == true,
+                    swipeToFind = (st.act as? Act.Tap)?.swipe == true,
                     tryEach = (st.act as? Act.Tap)?.tryEach == true,
-                    settleMs = if (action is Action.Tap) SETTLE_MS else Transition.DEFAULT_SETTLE,
+                    settleMs = if (action is Action.Tap || action is Action.LongPress || action is Action.Input) SETTLE_MS else Transition.DEFAULT_SETTLE,
                     route = i + 1,
                     by = By.RECORD,
                     extra = extra,
@@ -305,8 +319,10 @@ object RecordToV3 {
                 } else {
                     val f = add(null, FINAL, StateConds())
                     f.final = FinalKind.SUCCESS
+                    end?.let { f.views += it.view }
                     transitions[last] = transitions[last].copy(to = listOf(f.path), assume = true)
-                    notes += "확인 글자가 없고 마지막 화면이 지나온 화면이라 조건 없는 끝 상태 (반응이 있으면 추정 성공)"
+                    notes += "확인 글자가 없고 마지막 화면이 지나온 화면이라 조건 없는 끝 상태" +
+                        if (end != null) " (끝 화면과 비교, 안 맞으면 반응으로 추정 성공)" else " (반응이 있으면 추정 성공)"
                 }
             }
 
@@ -319,8 +335,9 @@ object RecordToV3 {
         }
 
         fun toState(sb: SB): MState {
-            // 자식이 있는 상태는 sig 없음 (위 설명). 처음 본 화면으로 만들고 다시 본 화면을 센다
-            val sig = if (sb.children.isEmpty() && sb.views.isNotEmpty() && sb.final == null) {
+            // 자식이 있는 상태는 sig 없음 (위 설명). 처음 본 화면으로 만들고 다시 본 화면을 센다.
+            // 끝 상태는 조건 없는 끝(`완료`)만: 녹화 끝 화면과 비교하는 데 쓴다
+            val sig = if (sb.children.isEmpty() && sb.views.isNotEmpty() && (sb.final == null || sb.conds.isEmpty())) {
                 sb.views.drop(1).fold(Sig.first(SigFeatures.of(sb.views[0], id))) { s, v -> s.observe(SigFeatures.of(v, id)) }
             } else null
             return MState(

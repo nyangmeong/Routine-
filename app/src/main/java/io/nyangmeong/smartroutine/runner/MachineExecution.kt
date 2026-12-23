@@ -22,6 +22,8 @@ import io.nyangmeong.smartroutine.recipe.Transition
 import io.nyangmeong.smartroutine.screen.ScreenPrint
 import io.nyangmeong.smartroutine.screen.ScreenReader
 import io.nyangmeong.smartroutine.screen.ScreenSnapshot
+import io.nyangmeong.smartroutine.screen.UiElement
+import io.nyangmeong.smartroutine.screen.isHorizontal
 import io.nyangmeong.smartroutine.service.RoutineAccessibilityService
 import kotlinx.coroutines.CancellationException
 import org.json.JSONObject
@@ -88,7 +90,7 @@ internal class MachineExecution(
                 is Planner.Next.Finished -> return finished(n.state)
                 is Planner.Next.NoPath -> {
                     val why = "${name(current)}에서 목표(${n.goal.joinToString { name(it) }})로 가는 길이 없음" + failedText()
-                    if (!tryAny() && !revealChild() && !ai(noPathSituation(n.goal))) throw StepFailed(why + (lastAiFail?.let { " / AI: $it" } ?: ""))
+                    if (!tryAny() && !revealChild() && !skipOptional() && !ai(noPathSituation(n.goal))) throw StepFailed(why + (lastAiFail?.let { " / AI: $it" } ?: ""))
                 }
                 is Planner.Next.Run -> step(n.t, n.milestone, n.path)
             }
@@ -168,16 +170,40 @@ internal class MachineExecution(
         when (val a = t.action) {
             is Action.Tap -> {
                 if (t.tryEach) return tryEach(t, a.target)
-                watchSwitch = true
-                val el = try { findWithRetry(a.target, t.timeoutMs, t.scrollToFind) } finally { watchSwitch = false }
-                if (el == null) {
-                    if (switchedTo != null) return false
-                    note("[${t.id}] 요소를 못 찾음: ${a.target} → 이 상태에서는 빼고 다시 고름")
-                    return false
-                }
+                val el = findFor(t, a.target) ?: return false
                 note("찾음: ${el.toLine()}")
                 if (!service.tap(el)) {
                     note("[${t.id}] 누르기 실패")
+                    return false
+                }
+            }
+            is Action.LongPress -> {
+                val el = findFor(t, a.target) ?: return false
+                note("찾음: ${el.toLine()}")
+                if (!service.longPress(el)) {
+                    note("[${t.id}] 길게 누르기 실패")
+                    return false
+                }
+            }
+            is Action.Input -> {
+                val el = (a.into?.let { findFor(t, it) } ?: findInputField(t.timeoutMs)) ?: run {
+                    if (a.into == null) note("[${t.id}] 글자를 넣을 입력칸이 화면에 없음")
+                    return false
+                }
+                note("입력칸: ${el.toLine()}")
+                if (!service.setText(el, a.text, a.enter)) {
+                    note("[${t.id}] 글자 넣기 실패 (이 입력칸은 접근성으로 글자를 받지 않음)")
+                    return false
+                }
+            }
+            is Action.Drag -> {
+                val from = findFor(t, a.from) ?: return false
+                val to = ScreenReader.snapshot(service).find(a.to) ?: run {
+                    note("[${t.id}] 끌어다 놓을 자리를 못 찾음: ${a.to}")
+                    return false
+                }
+                if (!service.drag(from, to)) {
+                    note("[${t.id}] 끌기 실패")
                     return false
                 }
             }
@@ -191,13 +217,82 @@ internal class MachineExecution(
             }
             Action.Back -> if (!service.back()) throw StepFailed("뒤로가기 실패")
             Action.Home -> if (!service.home()) throw StepFailed("홈 이동 실패")
-            is Action.Scroll -> if (!service.scroll(ScreenReader.snapshot(service).mainScrollable(), a.down)) {
-                note("[${t.id}] 넘기기 실패")
-                return false
+            is Action.Scroll -> {
+                val snap = ScreenReader.snapshot(service)
+                val list = listFor(snap, a.dir.horizontal, a.within)
+                val ok = if (a.dir.horizontal) list?.let { service.swipeSideways(it, a.dir.forward) } ?: false
+                else service.scroll(list, a.dir.forward)
+                if (!ok) {
+                    note("[${t.id}] 넘기기 실패" + if (list == null) " (넘길 목록이 없음)" else "")
+                    return false
+                }
             }
             is Action.Wait -> delay(a.ms)
         }
         return true
+    }
+
+    /**
+     * 누르기·길게 누르기의 요소 찾기: 기다리며(`scrollToFind`면 아래로 넘기며), 그래도 없고 `swipeToFind`면 가로 목록을 넘기며.
+     * 기다리는 동안 배운 자식 상태로 바뀌면([interruptFind]) 조용히 null
+     */
+    private suspend fun findFor(t: Transition, target: Selector): UiElement? {
+        watchSwitch = true
+        val el = try { findWithRetry(target, t.timeoutMs, t.scrollToFind) } finally { watchSwitch = false }
+        if (el != null || switchedTo != null) return el
+        if (t.swipeToFind) swipeFind(target)?.let { return it }
+        note("[${t.id}] 요소를 못 찾음: $target → 이 상태에서는 빼고 다시 고름")
+        return null
+    }
+
+    /** 가로 목록(카드 줄·배너, 탭 페이지는 뒤로)을 하나씩 옆으로 넘기며 [target]을 찾는다. 목록마다 끝까지(최대 [SWIPE_FIND_MAX]번) */
+    private suspend fun swipeFind(target: Selector): UiElement? {
+        val lists = ScreenReader.snapshot(service).horizontalScrollables().take(3)
+        if (lists.isEmpty()) return null
+        note("'${label(target)}'이(가) 안 보여 가로 목록 ${lists.size}개를 옆으로 넘기며 찾음")
+        for ((i, l0) in lists.withIndex()) {
+            var last: String? = null
+            for (k in 1..SWIPE_FIND_MAX) {
+                waitIfPaused()
+                val snap = snapshot()
+                // 넘길 때마다 목록 요소를 다시 읽는다 (같은 자리·크기의 것)
+                val l = snap.horizontalScrollables().firstOrNull { it.bounds == l0.bounds } ?: break
+                val sig = snap.labelsIn(l, 6).joinToString("|")
+                if (sig == last) break // 끝에 닿음
+                last = sig
+                if (!service.swipeSideways(l, next = true)) break
+                delay(700)
+                snapshot().find(target)?.let {
+                    note("가로 목록 ${i + 1}을(를) ${k}번 넘겨서 찾음: ${it.toLine()}")
+                    return it
+                }
+            }
+        }
+        return null
+    }
+
+    /** 넘길 목록: [within] 요소를 품은 가장 작은 목록, 없으면 세로는 가장 큰 세로 목록, 가로는 탭 페이지 → 가장 큰 가로 목록 */
+    private fun listFor(snap: ScreenSnapshot, horizontal: Boolean, within: Selector?): UiElement? {
+        val lists = if (horizontal) snap.horizontalScrollables() else snap.elements.filter { it.scrollable && !isHorizontal(it) }
+        within?.let { sel ->
+            val el = snap.find(sel)
+            if (el == null) note("넘길 목록 안의 '${label(sel)}'이(가) 안 보여 기본 목록을 넘김")
+            el?.let { e -> lists.filter { it.bounds.contains(e.bounds) }.minByOrNull { it.bounds.width().toLong() * it.bounds.height() } }?.let { return it }
+        }
+        return if (horizontal) lists.firstOrNull { snap.isPage(it) } ?: lists.firstOrNull() else snap.mainScrollable()
+    }
+
+    /** 글자를 넣을 칸: 지금 입력 중인 칸, 없으면 화면의 첫 입력칸 (나타날 때까지 기다림) */
+    private suspend fun findInputField(timeoutMs: Long): UiElement? {
+        var deadline = System.currentTimeMillis() + timeoutMs
+        while (true) {
+            deadline += waitIfPaused()
+            val snap = snapshot()
+            val edits = snap.elements.filter { it.editable }
+            (edits.firstOrNull { it.focused } ?: edits.firstOrNull())?.let { return it }
+            if (System.currentTimeMillis() > deadline) return null
+            delay(POLL_MS)
+        }
     }
 
     /**
@@ -345,8 +440,9 @@ internal class MachineExecution(
             return
         }
         val states = to.mapNotNull(m::state)
-        // 조건 없는 끝 상태(확인 단계 없이 녹화한 레시피): 화면으로 볼 수 없으니 반응이 있으면 추정 성공
-        val bareFinal = states.firstOrNull { it.final != null && it.isProgress }
+        // 조건 없는 끝 상태(확인 글자 없이 녹화한 레시피): 녹화 때 끝 화면의 특징(sig)이 있으면 화면을 비교해 알아보고,
+        // 없거나(예전 파일) 끝까지 안 맞으면 반응이 있을 때 추정 성공
+        val bareFinal = states.firstOrNull { it.isBareFinal }
         val progress = states.filter { it.isProgress && it.final == null }.map { it.path }
         if (bareFinal == null && progress.size == to.size) {
             current = progress.first()
@@ -371,7 +467,10 @@ internal class MachineExecution(
             if (ok is Recognizer.Result.Known) {
                 val s = ok.state
                 when {
-                    s.final != null -> return enter(s, "도착 (" + evidence(s, snap) + ")")
+                    s.final != null -> {
+                        visit(s, snap)
+                        return enter(s, "도착 (" + evidence(s, snap) + ")")
+                    }
                     to.any { Machine.within(s.path, it) } -> if (!selfLoop || moved) {
                         visit(s, snap)
                         return enter(s, "도착")
@@ -382,7 +481,7 @@ internal class MachineExecution(
                     bareFinal == null && t.from.none { Machine.within(s.path, it) } -> return enter(s, "예상 밖 도착 (예상: ${to.joinToString { name(it) }})")
                 }
             }
-            if (bareFinal != null && moved) return assume(t, bareFinal)
+            if (bareFinal != null && bareFinal.sig == null && moved) return assume(t, bareFinal)
             for ((p, sel) in probes) {
                 if (sel != null && snap.find(sel) != null) {
                     current = p
@@ -394,6 +493,10 @@ internal class MachineExecution(
             delay(POLL_MS)
         }
         if (bareFinal != null) {
+            if (moved) {
+                note("끝 화면이 녹화 때와 달라 화면 비교로는 확인 못 함")
+                return assume(t, bareFinal)
+            }
             // 켜고 끄는 버튼(셔플 등)은 눌러도 화면이 거의 안 바뀐다: AI에게 목표를 이뤘는지 보게 한다
             note("${describe(t)} 뒤 화면 반응을 못 봄 → AI 판단")
             if (ai("${describe(t)} 을(를) 했는데 화면이 거의 안 바뀌었다. 목표가 이뤄졌는지 보고, 안 됐으면 이룬다.")) return
@@ -416,10 +519,16 @@ internal class MachineExecution(
         throw StepFailed("${describe(t)} 뒤 화면을 알아보지 못함 (예상: ${to.joinToString { name(it) }}, 지금: ${ScreenPrint.of(snap).name}, ${resultText(last)})")
     }
 
-    /** 끝 상태의 증거: 화면에 보인 요소, 또는 최근에 본 글자 */
-    private fun evidence(s: MState, snap: ScreenSnapshot): String = s.conds.seen.joinToString(", ") { sel ->
-        snap.find(sel)?.let { "보임: " + it.text.ifBlank { it.desc } } ?: recentMatch(sel, s.recentMs) ?: "?"
-    }.ifEmpty { "조건 맞음" }
+    /** 끝 상태의 증거: 화면에 보인 요소, 또는 최근에 본 글자. 조건 없는 끝 상태는 녹화 때 끝 화면과 비슷한 정도 */
+    private fun evidence(s: MState, snap: ScreenSnapshot): String {
+        if (s.isBareFinal && s.sig != null) {
+            val sc = rec.score(s, SigFeatures.of(ScreenView.of(snap), m.id).toSet())
+            return "끝 화면과 비슷함 ${(sc * 100).toInt()}%"
+        }
+        return s.conds.seen.joinToString(", ") { sel ->
+            snap.find(sel)?.let { "보임: " + it.text.ifBlank { it.desc } } ?: recentMatch(sel, s.recentMs) ?: "?"
+        }.ifEmpty { "조건 맞음" }
+    }
 
     private fun assume(t: Transition, f: MState) {
         assumed = "완료 표시를 못 봤지만 ${describe(t)} 뒤 화면이 반응함"
@@ -479,7 +588,8 @@ internal class MachineExecution(
      */
     private suspend fun revealChild(): Boolean {
         val cur = m.state(current) ?: return false
-        val kids = m.allStates.filter { it.path != cur.path && Machine.within(it.path, cur.path) && it.conds.seen.isNotEmpty() }
+        // 팝업은 넘긴다고 나오지 않는다
+        val kids = m.allStates.filter { it.path != cur.path && Machine.within(it.path, cur.path) && it.conds.seen.isNotEmpty() && it.conds.popup != true }
         if (kids.isEmpty() || !revealed.add(cur.path)) return false
         val expected = kids.map { it.path }
         note("${name(current)}의 자식 상태(${expected.joinToString { name(it) }})를 찾아 화면을 넘겨 봄")
@@ -499,6 +609,30 @@ internal class MachineExecution(
             }
         }
         note("${REVEAL_SCROLLS}번 넘겨도 자식 상태가 안 보임")
+        return false
+    }
+
+    /** 이번 실행에서 건너뛴 이정표 (사용 기록의 skips) */
+    private val skipped = mutableListOf<String>()
+
+    /**
+     * 가끔만 나오는 화면의 이정표 건너뛰기 (AI 전에). 지금 이정표의 출발 상태가 지금 상태의 자식(녹화 때만 뜬 안내·팝업 등)인데
+     * 그 화면이 안 나왔고(넘겨서 찾기도 실패), 뒤 이정표로는 길이 있으면 그 이정표로 넘어간다.
+     * 마지막 이정표는 건너뛰지 않는다(목표 그 자체). 출발 상태가 지금 상태 자신이면(요소만 없음) 건너뛰지 않고 AI에게
+     */
+    private fun skipOptional(): Boolean {
+        val ms = planner.milestones.getOrNull(passed) ?: return false
+        if (passed + 1 >= planner.milestones.size) return false
+        if (ms.from.none { it != current && it != Machine.START && it != Machine.ANY && Machine.within(it, current) }) return false
+        for (p in passed + 1 until planner.milestones.size) {
+            if (planner.next(current, p, exclude, failedAt) !is Planner.Next.Run) continue
+            val skippedNow = planner.milestones.subList(passed, p)
+            note("이정표 건너뜀: " + skippedNow.joinToString { "[${it.id}] ${describe(it)}" } +
+                " (${ms.from.joinToString { name(it) }} 화면이 안 나옴. 녹화 때만 나온 화면일 수 있음)")
+            skipped += skippedNow.map { it.id }
+            passed = p
+            return true
+        }
         return false
     }
 
@@ -571,8 +705,16 @@ internal class MachineExecution(
         is Action.Open -> "링크 열기"
         Action.Back -> "뒤로"
         Action.Home -> "홈"
-        is Action.Scroll -> "넘기기"
+        is Action.Scroll -> when (a.dir) {
+            Action.Scroll.Dir.DOWN -> "아래로 넘기기"
+            Action.Scroll.Dir.UP -> "위로 넘기기"
+            Action.Scroll.Dir.NEXT -> "옆으로 넘기기"
+            Action.Scroll.Dir.PREV -> "옆으로 (이전) 넘기기"
+        }
         is Action.Wait -> "${a.ms}ms 기다림"
+        is Action.Input -> "글자 넣기 (${a.text.length}자)" + if (a.enter) " + 완료 키" else ""
+        is Action.LongPress -> "'${label(a.target)}' 길게 누르기"
+        is Action.Drag -> "'${label(a.from)}'을(를) '${label(a.to)}'(으)로 끌기"
     }
 
     // ── AI (명세 5.4) ──
@@ -623,7 +765,7 @@ internal class MachineExecution(
         handoff = null
         val ms = planner.milestones.getOrNull(passed)?.takeIf { (it.id to current) in failedAt }
         // 끝을 확인할 글자가 없는 레시피(조건 없는 끝 상태)는 AI가 "다 됐다"고 판단해 끝낼 수 있다 (명세 3.6 AI 판단)
-        val bare = m.allStates.firstOrNull { it.final == FinalKind.SUCCESS && it.isProgress }
+        val bare = m.allStates.firstOrNull { it.final == FinalKind.SUCCESS && it.isBareFinal }
         val ctx = GoalContext(
             service = service,
             machine = m,
@@ -640,14 +782,22 @@ internal class MachineExecution(
                 val snap = ScreenReader.snapshot(service)
                 remember(snap)
                 // AI가 움직인 뒤에는 이정표를 다 안 지났어도 끝 상태를 본다 (AI가 이정표 일을 대신 했을 수 있다)
-                val k = rec.recognize(ScreenView.of(snap), finals = trace.isNotEmpty() || passed >= planner.milestones.size) { sel, ms2 -> recentMatch(sel, ms2) != null }
+                // 조건 없는 끝 상태는 화면 비교뿐이라 이정표를 다 지난 뒤에만 (지나가는 화면과 헷갈림)
+                val k = rec.recognize(
+                    ScreenView.of(snap), finals = trace.isNotEmpty() || passed >= planner.milestones.size,
+                    bareFinals = passed >= planner.milestones.size,
+                ) { sel, ms2 -> recentMatch(sel, ms2) != null }
                 val f = (k as? Recognizer.Result.Known)?.state?.takeIf { it.final != null } ?: return@reached null
                 reachedFinal = f.path
                 "끝 상태 ${name(f.path)}: " + evidence(f, snap)
             },
             expectedPackage = expectedPackage,
             takeover = { snap, moved -> takeoverAt(snap, moved, start, startView) },
-            acted = { b, a, af -> trace += TraceStep(seenOf(b, if (trace.isEmpty()) start else null), a, seenOf(af, null)) },
+            acted = { b, a, af ->
+                trace += TraceStep(seenOf(b, if (trace.isEmpty()) start else null), a, seenOf(af, null))
+                // 같은 화면들을 3번 넘게 오가면 실패 (AI가 맴돎)
+                track(af, scrolled = a == Learner.SCROLL || a == Learner.SWIPE)
+            },
             allowDone = bare != null,
         )
         note("AI 부름 (${aiRuns}/${m.limit("aiRuns")}): $situation")
@@ -753,6 +903,11 @@ internal class MachineExecution(
     override fun afterSuccess() {
         var mm = m
         val changes = mutableListOf<String>()
+        // 끝을 확인하지 못한 성공(추정)에서는 AI가 찾은 길을 배우지 않는다: 엉뚱한 곳을 눌러 화면만 바뀐 것일 수 있다
+        if (assumed != null && traces.isNotEmpty()) {
+            note("끝을 확인하지 못한 성공이라 AI가 찾은 길은 배우지 않음 ($assumed)")
+            traces.clear()
+        }
         for ((trace, ms) in traces) {
             val r = Learner.learnPath(mm, trace, m.id, ms)
             mm = r.machine
@@ -763,7 +918,7 @@ internal class MachineExecution(
             note("레시피 자동 개선 꺼짐: AI가 찾은 길을 저장하지 않음 (${changes.joinToString("; ")})")
             mm = m
         }
-        mm = Learner.stats(mm, uses, fails, SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date()))
+        mm = Learner.stats(mm, uses, fails, SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date()), skipped)
         mm = Learner.sigs(mm, visits)
         // 차례로 누르기 지도: 같은 찾기 조건의 전이마다
         if (eachMaps.isNotEmpty()) mm = mm.copy(transitions = mm.transitions.map { t ->
@@ -817,6 +972,8 @@ internal class MachineExecution(
         private const val REVEAL_SETTLE_MS = 800L
         /** 차례로 누르기 최대 횟수 (HoYoLAB 게임 10개쯤: 끝에서 끝까지 두 번 가도 됨) */
         private const val TRY_EACH_MAX = 30
+        /** 옆으로 넘기며 찾기: 가로 목록 하나를 넘기는 최대 번수 */
+        private const val SWIPE_FIND_MAX = 8
         /** 차례로 누르기 지도를 저장하는 전이 키 (화면 → 몇 번째(0부터) → 결과 화면) */
         private const val EACH_MAP = "_eachMap"
     }

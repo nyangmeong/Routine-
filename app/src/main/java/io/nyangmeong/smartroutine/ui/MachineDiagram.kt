@@ -35,7 +35,7 @@ import kotlin.math.min
 /**
  * v3 상태 머신 그림. 상자 = 전이에 나오는 상태(`@start` 포함), 화살표 = 전이.
  * 줄 = `@start`에서 몇 번 만에 오는지. 상자를 누르면 [onState], 화살표 이름을 누르면 [onTransition].
- * 화살표: 이동만 = 실선, 해야 함 = 점선, 모름 = 흐린 점선. 기본 경로는 굵게
+ * 화살표: 이동 = 실선, 할 일 = 점선, 미확인 = 흐린 점선. 기본 경로는 굵게
  */
 @Composable
 fun MachineDiagram(m: Machine, onState: (String) -> Unit, onTransition: (Transition) -> Unit, modifier: Modifier = Modifier) {
@@ -218,6 +218,9 @@ fun actionShort(t: Transition): String = when (val a = t.action) {
     io.nyangmeong.smartroutine.recipe.Action.Home -> "홈"
     is io.nyangmeong.smartroutine.recipe.Action.Scroll -> "넘기기"
     is io.nyangmeong.smartroutine.recipe.Action.Wait -> "기다리기"
+    is io.nyangmeong.smartroutine.recipe.Action.Input -> "글자 넣기"
+    is io.nyangmeong.smartroutine.recipe.Action.LongPress -> (a.target.textAny.firstOrNull() ?: a.target.textContains.firstOrNull() ?: "요소") + " 길게"
+    is io.nyangmeong.smartroutine.recipe.Action.Drag -> "끌기"
 }
 
 private fun clip(c: Offset, toward: Offset, hw: Float, hh: Float): Offset {

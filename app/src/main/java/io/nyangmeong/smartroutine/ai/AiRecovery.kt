@@ -77,8 +77,6 @@ object AiRecovery : GoalRecovery {
 
     // ── 목표 복구: 레시피대로 안 될 때 목표를 보고 직접 누르며 간다 ──
 
-    private const val MAX_GOAL_TAPS = 6
-    private const val MAX_GOAL_ASKS = 12
 
     /** 목표 복구에서 한 화면을 아래로(위로) 넘기는 최대 횟수, 가로 목록 하나를 옆으로 넘기는 최대 횟수, 기다리기 최대 횟수 */
     private const val MAX_GOAL_SCROLLS = 3
@@ -107,7 +105,6 @@ object AiRecovery : GoalRecovery {
         val which = if (labels.isEmpty()) "가로 목록(위에서 ${list.bounds.top}px)" else labels.joinToString("·") { "'$it'" } + "이(가) 있는 가로 목록"
         return "옆으로 넘기기: $which 의 다음 항목 보기 (찾는 것이 카드 줄·배너 안 오른쪽에 숨어 있을 듯할 때)"
     }
-    private const val MAX_GOAL_MS = 120_000L
 
     /** 목표 복구에서 막다른 곳이라 되돌아가는 최대 횟수 */
     private const val MAX_GOAL_BACKS = 2
@@ -126,7 +123,11 @@ object AiRecovery : GoalRecovery {
         val (eng, why) = engines(service, ctx.machine)
         if (eng == null) return GoalOutcome.Failed(why!!)
         ctx.note("목표 복구 시작 ${eng.desc}: ${ctx.situation}")
-        val deadline = System.currentTimeMillis() + MAX_GOAL_MS
+        // 한 번 부를 때 제한 (레시피 limits: aiTaps·aiAsks·aiMs)
+        val maxTaps = ctx.machine.limit("aiTaps").toInt()
+        val maxAsks = ctx.machine.limit("aiAsks").toInt()
+        val maxMs = ctx.machine.limit("aiMs")
+        val deadline = System.currentTimeMillis() + maxMs
         val taps = mutableListOf<String>()
         val noEffect = mutableSetOf<String>()
         // 화면(구조)마다 이미 누른 것: 같은 화면에서 같은 것을 또 누르지 않는다 (YouTube 홈에서 '홈'을 세 번 누름, QA.md T)
@@ -167,8 +168,8 @@ object AiRecovery : GoalRecovery {
             val snap = waitForApp(service, ctx.expectedPackage, ctx.checkpoint)
                 ?: return GoalOutcome.Failed("레시피의 앱(${ctx.expectedPackage})이 화면 앞에 없어 멈춤" + path(taps))
             ctx.takeover?.invoke(snap, history.isNotEmpty())?.let { return GoalOutcome.Resume(it + path(taps)) }
-            if (taps.size >= MAX_GOAL_TAPS || asks >= MAX_GOAL_ASKS) return GoalOutcome.Failed("${taps.size}번 눌렀지만 목표에 닿지 못함" + path(taps))
-            if (System.currentTimeMillis() > deadline) return GoalOutcome.Failed("${MAX_GOAL_MS / 1000}초를 넘어 멈춤" + path(taps))
+            if (taps.size >= maxTaps || asks >= maxAsks) return GoalOutcome.Failed("${taps.size}번 눌렀지만 목표에 닿지 못함" + path(taps))
+            if (System.currentTimeMillis() > deadline) return GoalOutcome.Failed("${maxMs / 1000}초를 넘어 멈춤" + path(taps))
 
             val here = ScreenPrint.of(snap).hint()
             val selectedTabs = here.selected.map(ScreenHint::normTab).toSet()
@@ -236,7 +237,7 @@ object AiRecovery : GoalRecovery {
                             swiped += here to labels
                             if (!service.swipeSideways(list, next = true)) ctx.note("옆으로 넘기기 실패")
                             delay(1000)
-                            ctx.acted(snap, "scroll", ScreenReader.snapshot(service))
+                            ctx.acted(snap, io.nyangmeong.smartroutine.recipe.Learner.SWIPE, ScreenReader.snapshot(service))
                         }
                         else -> {
                             ctx.note("[목표 $asks] AI: 기다림")

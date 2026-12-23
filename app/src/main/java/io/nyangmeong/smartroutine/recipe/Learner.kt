@@ -5,7 +5,10 @@ import io.nyangmeong.smartroutine.screen.ScreenPrint
 /** AI가 본 화면: 아는 상태면 [state], 아니면 화면 요약으로 새 상태를 만든다 */
 data class SeenScreen(val state: String?, val view: ScreenView, val name: String)
 
-/** AI 행동 하나: [action] = 누른 글자, "back", "scroll"(아래·위·옆으로 넘기기 모두. 화면을 옮기지 않아 전이로 만들지 않음) */
+/**
+ * AI 행동 하나: [action] = 누른 글자, "back", "scroll"(아래·위로 넘기기. 화면을 옮기지 않아 전이로 만들지 않음),
+ * "swipe"(옆으로 넘기기. 다른 상태(옆 탭 페이지)로 가면 넘기기 전이, 같은 상태면 다음 누르기에 '옆으로 넘겨 찾기')
+ */
 data class TraceStep(val from: SeenScreen, val action: String, val to: SeenScreen)
 
 /**
@@ -19,8 +22,9 @@ object Learner {
 
     const val BACK = "back"
     const val SCROLL = "scroll"
+    const val SWIPE = "swipe"
 
-    private class Node(val key: String, val seen: SeenScreen, var scrolled: Boolean = false)
+    private class Node(val key: String, val seen: SeenScreen, var scrolled: Boolean = false, var swiped: Boolean = false)
 
     /**
      * @param relabel 요소를 못 찾아 AI를 부른 이정표. AI가 그 출발 상태에서 한 번 눌러 그 도착 상태로 갔으면 새 전이 대신 그 이정표 글자에 더한다
@@ -48,6 +52,10 @@ object Learner {
                 continue
             }
             val k = key(st.to)
+            if (st.action == SWIPE && k == nodes.last().key) {
+                nodes.last().swiped = true
+                continue
+            }
             val at = nodes.indexOfFirst { it.key == k }
             if (at >= 0) {
                 while (nodes.size > at + 1) nodes.removeAt(nodes.lastIndex)
@@ -61,7 +69,7 @@ object Learner {
         if (actions.isEmpty()) return Result(m, listOf("AI가 지나간 길이 고리뿐이라 배울 것 없음"))
 
         // 이정표 글자 바뀜: 출발 → (한 번 누름) → 도착
-        if (relabel != null && actions.size == 1 && actions[0] != BACK) {
+        if (relabel != null && actions.size == 1 && actions[0] != BACK && actions[0] != SWIPE) {
             val a = nodes[0].seen.state
             val b = nodes[1].seen.state
             val tap = relabel.action as? Action.Tap
@@ -81,7 +89,7 @@ object Learner {
                 pathOf[n.key] = n.seen.state
                 continue
             }
-            val nextTap = actions.getOrNull(i)?.takeIf { it != BACK }?.let(Selector::stableFor)
+            val nextTap = actions.getOrNull(i)?.takeIf { it != BACK && it != SWIPE }?.let(Selector::stableFor)
             val made = newState(mm, n.seen, salt, nextTap)
             if (made == null) {
                 pathOf[n.key] = null
@@ -99,7 +107,11 @@ object Learner {
         for ((i, a) in actions.withIndex()) {
             val from = pathOf[nodes[i].key] ?: continue
             val to = pathOf[nodes[i + 1].key] ?: continue
-            val action = if (a == BACK) Action.Back else Selector.stableFor(a)?.let { Action.Tap(it) }
+            val action = when (a) {
+                BACK -> Action.Back
+                SWIPE -> Action.Scroll(Action.Scroll.Dir.NEXT)
+                else -> Selector.stableFor(a)?.let { Action.Tap(it) }
+            }
             if (action == null) {
                 changes += "'$a' 은(는) 다음에 다시 찾을 수 없는 글자(숫자 등)라 길을 안 배움"
                 continue
@@ -110,10 +122,11 @@ object Learner {
             val t = Transition(
                 id = "t$no", from = listOf(from), action = action, to = listOf(to), by = By.AI,
                 scrollToFind = nodes[i].scrolled && action is Action.Tap,
+                swipeToFind = nodes[i].swiped && action is Action.Tap,
             )
             val withT = mm.copy(transitions = mm.transitions + t)
             mm = withT.copy(transitions = withT.transitions.map { if (it.id == t.id) it.copy(effect = Effects.auto(withT, it)) else it })
-            changes += "새 갈래 [${t.id}] '$from' → ${if (a == BACK) "뒤로" else "'$a'"} → '$to'"
+            changes += "새 갈래 [${t.id}] '$from' → ${when (a) { BACK -> "뒤로"; SWIPE -> "옆으로 넘기기"; else -> "'$a'" }} → '$to'"
         }
         return Result(mm, changes)
     }
@@ -131,7 +144,7 @@ object Learner {
         val out = trace.toMutableList()
         for (i in out.indices) {
             val st = out[i]
-            if (st.action == BACK || st.action == SCROLL) continue
+            if (st.action == BACK || st.action == SCROLL || st.action == SWIPE) continue
             val a = refine(m, st.from).state ?: continue
             if (refine(m, st.to).state != a) continue
             val fa = SigFeatures.of(st.from.view, salt).toSet()
@@ -140,7 +153,7 @@ object Learner {
             val cover = st.from.copy(state = null)
             out[i] = st.copy(from = cover)
             // 노드는 앞 행동(넘기기 빼고)의 도착 화면으로 만들므로 그것도 같은 화면으로. 앞 행동이 없으면 첫 출발
-            val j = (i - 1 downTo 0).firstOrNull { out[it].action != SCROLL }
+            val j = (i - 1 downTo 0).firstOrNull { out[it].action != SCROLL && out[it].action != SWIPE }
             if (j != null) out[j] = out[j].copy(to = cover) else out[0] = out[0].copy(from = cover)
         }
         return out
@@ -209,14 +222,15 @@ object Learner {
     fun appOf(m: Machine, s: MState): String? =
         generateSequence(s) { it.parentPath?.let(m::state) }.firstNotNullOfOrNull { it.conds.app } ?: m.app
 
-    /** 전이 사용 기록 (명세 4.1 `stats`) */
-    fun stats(m: Machine, used: Map<String, Int>, failed: Map<String, Int>, date: String): Machine =
+    /** 전이 사용 기록 (명세 4.1 `stats`). [skipped]: 그 화면이 안 나와 건너뛴 이정표 */
+    fun stats(m: Machine, used: Map<String, Int>, failed: Map<String, Int>, date: String, skipped: Collection<String> = emptyList()): Machine =
         m.copy(transitions = m.transitions.map { t ->
             val u = used[t.id] ?: 0
             val f = failed[t.id] ?: 0
-            if (u == 0 && f == 0) t else {
+            val k = skipped.count { it == t.id }
+            if (u == 0 && f == 0 && k == 0) t else {
                 val s = t.stats ?: TStats()
-                t.copy(stats = s.copy(uses = s.uses + u - f, fails = s.fails + f, last = date))
+                t.copy(stats = s.copy(uses = s.uses + u - f, fails = s.fails + f, skips = s.skips + k, last = date))
             }
         })
 

@@ -35,6 +35,24 @@ class PlannerTest {
         assertEquals(listOf("t2", "t1", "t3") to false, run(p.next("스토어/업데이트 안내", 0)))
     }
 
+    @Test fun `가끔 뜨는 자식 화면의 이정표 - 들어오는 전이가 없으면 부모까지는 간다`() {
+        val p = Planner(MachineJson.parse(
+            """{ "format": 3, "id": "o", "app": "p",
+                "states": { "A": { "seen": ["A"], "states": { "안내": { "seen": ["안내"] } } }, "B": { "seen": ["B"] }, "끝": { "final": "success", "seen": ["끝"] } },
+                "transitions": [
+                  { "id": "t1", "route": 1, "from": "@start", "launch": "p", "to": "A" },
+                  { "id": "t2", "route": 2, "from": "A/안내", "tap": "확인", "to": "A", "effect": "needed" },
+                  { "id": "t3", "route": 3, "from": "A", "tap": "다음", "to": "B" },
+                  { "id": "t4", "route": 4, "from": "B", "tap": "실행", "to": "끝" }
+                ] }""", "o"))
+        assertEquals(listOf("t2", "t3", "t4"), p.milestones.map { it.id })
+        // 시작에서: 안내로 가는 길은 없지만 부모 A까지는 간다 (예전엔 길 없음 → 앱도 안 켜고 AI)
+        assertEquals(listOf("t1") to false, run(p.next(Machine.START, 0)))
+        // 부모에 와서도 안내가 없으면 길 없음 → 실행기가 넘겨 찾기·건너뛰기
+        assertTrue(p.next("A", 0) is Next.NoPath)
+        assertEquals(listOf("t2") to true, run(p.next("A/안내", 0)))
+    }
+
     @Test fun `이정표가 실패하면 길 없음`() {
         val p = Planner(MachineJson.parse(Examples.galaxyV3, "test"))
         assertTrue(p.next("출석 페이지/출석 전", 1, exclude = setOf("t7")) is Next.NoPath)

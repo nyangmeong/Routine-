@@ -45,8 +45,8 @@ data class Machine(
         const val ANY = "@any"
 
         val DEFAULT_LIMITS = mapOf(
-            "maxTransitions" to 40L, "sameTransition" to 3L, "aiRuns" to 3L,
-            "aiTaps" to 6L, "aiAsks" to 12L, "aiMs" to 120_000L, "recognizeMs" to 600L,
+            "maxTransitions" to 40L, "sameTransition" to 3L, "aiRuns" to 5L,
+            "aiTaps" to 12L, "aiAsks" to 24L, "aiMs" to 240_000L, "recognizeMs" to 600L,
         )
 
         /** [path]가 [base] 자신이거나 그 아래 상태인지 (자식은 부모 상태 안에 있다, 명세 3.2) */
@@ -133,6 +133,12 @@ data class MState(
     val extra: Map<String, Any> = emptyMap(),
 ) {
     val isProgress get() = conds.isEmpty() && sig == null
+
+    /**
+     * 조건 없는 끝 상태: 확인할 글자가 없는 레시피의 끝. `sig`(녹화 때 끝 화면의 특징)가 있으면 화면을 비교해 알아보고,
+     * 없으면(예전 파일) 화면이 반응했는지로만 본다
+     */
+    val isBareFinal get() = final != null && conds.isEmpty()
     val parentPath: String? get() = path.substringBeforeLast('/', "").ifEmpty { null }
 
     fun selfAndDescendants(): List<MState> = listOf(this) + children.flatMap { it.selfAndDescendants() }
@@ -144,8 +150,33 @@ sealed class Action {
     data class Open(val url: String, val packageName: String? = null) : Action()
     data object Back : Action()
     data object Home : Action()
-    data class Scroll(val down: Boolean = true) : Action()
+
+    /**
+     * 넘기기. [dir]: 아래·위(세로 목록), 다음·이전(가로 목록·탭 페이지).
+     * [within]: 넘길 목록 안에 보이는 요소. 없으면 세로는 가장 큰 세로 목록, 가로는 탭 페이지 → 가장 큰 가로 목록
+     */
+    data class Scroll(val dir: Dir = Dir.DOWN, val within: Selector? = null) : Action() {
+        enum class Dir(val key: String, val horizontal: Boolean, val forward: Boolean) {
+            DOWN("down", false, true), UP("up", false, false), NEXT("next", true, true), PREV("prev", true, false);
+
+            companion object {
+                fun of(key: String) = entries.firstOrNull { it.key == key }
+            }
+        }
+    }
     data class Wait(val ms: Long) : Action()
+
+    /**
+     * 글자 넣기: 키보드로 치는 것이 아니라 입력칸에 글자를 바로 넣는다(접근성 ACTION_SET_TEXT).
+     * [into]: 입력칸. 없으면 지금 입력 중인 칸, 그것도 없으면 화면의 첫 입력칸. [enter]: 넣은 뒤 키보드의 완료·검색 키
+     */
+    data class Input(val text: String, val into: Selector? = null, val enter: Boolean = false) : Action()
+
+    /** 길게 누르기 */
+    data class LongPress(val target: Selector) : Action()
+
+    /** 끌기: [from] 요소를 잠깐 누르고 있다가 [to] 요소 자리로 옮긴다 (순서 바꾸기 등) */
+    data class Drag(val from: Selector, val to: Selector) : Action()
 }
 
 /** 동작 뒤에 이어서 할 일 */
@@ -180,7 +211,8 @@ enum class By(val key: String) {
     }
 }
 
-data class TStats(val uses: Int = 0, val fails: Int = 0, val wrong: Int = 0, val last: String? = null)
+/** @param skips 이정표인데 그 화면이 안 나와 건너뛴 횟수 (녹화 때만 나온 안내 등) */
+data class TStats(val uses: Int = 0, val fails: Int = 0, val wrong: Int = 0, val last: String? = null, val skips: Int = 0)
 
 data class Transition(
     val id: String,
@@ -193,6 +225,8 @@ data class Transition(
     val assume: Boolean = false,
     val timeoutMs: Long = DEFAULT_TIMEOUT,
     val scrollToFind: Boolean = false,
+    /** 누르기 요소가 안 보이면 가로 목록(카드 줄·배너)을 옆으로 넘기며 찾음 */
+    val swipeToFind: Boolean = false,
     /**
      * 누르기만: 맞는 요소가 여럿이고 무엇인지 글자로 알 수 없을 때(글자 없는 같은 id 아이콘) 하나씩 눌러 보며 `to`에 도착할 때까지.
      * 이미 본 화면이 나오면 다음 자리로 넘어간다 (명세 4.2)
@@ -222,9 +256,11 @@ object Effects {
 
     fun auto(m: Machine, t: Transition): Effect {
         val a = t.action
+        val other = if (t.by == By.AI) Effect.UNKNOWN else Effect.NEEDED
+        // 글자 넣기·길게 누르기·끌기는 무언가를 바꾼다
+        if (a is Action.Input || a is Action.LongPress || a is Action.Drag) return other
         if (a !is Action.Tap) return Effect.NONE
         val label = a.target.textAny.firstOrNull() ?: a.target.textContains.firstOrNull()
-        val other = if (t.by == By.AI) Effect.UNKNOWN else Effect.NEEDED
         label ?: return other
         if (label.trim() in ScreenHint.BACK_LABELS) return Effect.NONE
         val to = t.to?.singleOrNull()?.let(m::state) ?: return other
@@ -248,13 +284,20 @@ object Effects {
  * 틀리면 [RecipeFormatException](모든 오류를 한 번에), 저장은 하지만 알려야 할 것은 [check]의 경고.
  */
 object MachineJson {
-    private val ACTIONS = listOf("tap", "launch", "open", "back", "home", "scroll", "wait")
+    private val ACTIONS = listOf("tap", "launch", "open", "back", "home", "scroll", "wait", "input", "longPress", "drag")
     private val STATE_KEYS = setOf(
         "app", "activity", "heading", "selected", "popup", "seen", "notSeen", "sig", "final", "anytime", "recentMs", "message", "states",
     )
     private val T_KEYS = setOf(
-        "id", "from", "to", "then", "assume", "timeoutMs", "scrollToFind", "tryEach", "settleMs", "arriveMs", "route", "effect", "by", "stats",
+        "id", "from", "to", "then", "assume", "timeoutMs", "scrollToFind", "swipeToFind", "tryEach", "settleMs", "arriveMs", "route", "effect", "by", "stats",
     ) + ACTIONS
+
+    /** 찾기 조건: 글자 하나면 그 글자, 객체면 조건 */
+    private fun selectorOf(v: Any?, what: String): Selector = when (v) {
+        is String -> Selector(textAny = listOf(v))
+        is JSONObject -> Selector.fromJson(v)
+        else -> throw RecipeFormatException("$what 은(는) 글자나 찾기 조건")
+    }
     private val TOP_KEYS = setOf("format", "id", "name", "goal", "app", "ai", "notify", "judge", "limits", "states", "transitions")
 
     fun isV3(o: JSONObject) = o.optInt("format", 0) == Machine.FORMAT
@@ -374,11 +417,20 @@ object MachineJson {
         }
         val action: Action = try {
             when (val k = acts[0]) {
-                "tap" -> Action.Tap(when (val v = o.get(k)) {
-                    is String -> Selector(textAny = listOf(v))
-                    is JSONObject -> Selector.fromJson(v)
-                    else -> throw RecipeFormatException("tap은 글자나 찾기 조건")
-                })
+                "tap" -> Action.Tap(selectorOf(o.get(k), "tap"))
+                "longPress" -> Action.LongPress(selectorOf(o.get(k), "longPress"))
+                "input" -> when (val v = o.get(k)) {
+                    is String -> Action.Input(v)
+                    is JSONObject -> Action.Input(
+                        v.optString("text").takeIf { v.has("text") } ?: throw RecipeFormatException("input에 text 없음"),
+                        v.opt("into")?.let { selectorOf(it, "input.into") },
+                        v.optBoolean("enter", false),
+                    )
+                    else -> throw RecipeFormatException("input은 글자나 객체")
+                }
+                "drag" -> (o.get(k) as? JSONObject)?.let { v ->
+                    Action.Drag(selectorOf(v.opt("from"), "drag.from"), selectorOf(v.opt("to"), "drag.to"))
+                } ?: throw RecipeFormatException("drag는 {from, to} 객체")
                 "launch" -> when (val v = o.get(k)) {
                     is String -> Action.Launch(v)
                     is JSONObject -> Action.Launch(v.getString("package"), v.optBoolean("fresh", true))
@@ -391,7 +443,14 @@ object MachineJson {
                 }
                 "back" -> Action.Back
                 "home" -> Action.Home
-                "scroll" -> Action.Scroll(o.optString(k, "down") != "up")
+                "scroll" -> when (val v = o.get(k)) {
+                    is JSONObject -> Action.Scroll(
+                        Action.Scroll.Dir.of(v.optString("dir", "down")) ?: throw RecipeFormatException("scroll.dir는 down/up/next/prev"),
+                        v.opt("in")?.let { selectorOf(it, "scroll.in") },
+                    )
+                    is String -> Action.Scroll(Action.Scroll.Dir.of(v) ?: throw RecipeFormatException("scroll은 down/up/next/prev"))
+                    else -> Action.Scroll()
+                }
                 "wait" -> Action.Wait(o.getLong(k))
                 else -> error(k)
             }
@@ -425,13 +484,14 @@ object MachineJson {
             assume = o.optBoolean("assume", false),
             timeoutMs = o.optLong("timeoutMs", Transition.DEFAULT_TIMEOUT),
             scrollToFind = o.optBoolean("scrollToFind", false),
+            swipeToFind = o.optBoolean("swipeToFind", false),
             tryEach = o.optBoolean("tryEach", false).also { if (it && action !is Action.Tap) errors += "$where: tryEach는 tap에만" },
             settleMs = o.optLong("settleMs", Transition.DEFAULT_SETTLE),
             arriveMs = o.optLong("arriveMs", Transition.DEFAULT_ARRIVE),
             route = if (o.has("route")) o.optInt("route").takeIf { it > 0 } ?: run { errors += "$where: route는 1 이상"; null } else null,
             effect = o.optString("effect").ifBlank { null }?.let { k -> Effect.of(k) ?: run { errors += "$where: effect는 none/needed/unknown"; null } },
             by = o.optString("by").ifBlank { null }?.let { k -> By.of(k) ?: run { errors += "$where: by는 user/record/ai"; null } } ?: By.USER,
-            stats = o.optJSONObject("stats")?.let { s -> TStats(s.optInt("uses"), s.optInt("fails"), s.optInt("wrong"), s.optString("last").ifBlank { null }) },
+            stats = o.optJSONObject("stats")?.let { s -> TStats(s.optInt("uses"), s.optInt("fails"), s.optInt("wrong"), s.optString("last").ifBlank { null }, s.optInt("skips")) },
             extra = extras(o, T_KEYS),
         )
     }
@@ -552,7 +612,7 @@ object MachineJson {
 
     /** 글자 하나짜리 textAny는 글자로 줄인다 */
     private fun selectorJson(s: Selector): Any =
-        if (s.textAny.size == 1 && s.textContains.isEmpty() && s.resourceId == null && s.className == null && s.index == 0) s.textAny[0] else s.toJson()
+        if (s.textAny.size == 1 && s.textContains.isEmpty() && s.resourceId == null && s.className == null && s.index == 0 && s.near == null) s.textAny[0] else s.toJson()
 
     private fun selectorsJson(l: List<Selector>) = JSONArray().apply { l.forEach { put(selectorJson(it)) } }
 
@@ -568,10 +628,18 @@ object MachineJson {
             is Action.Open -> put("open", a.packageName?.let { JSONObject().put("url", a.url).put("package", it) } ?: a.url)
             Action.Back -> put("back", true)
             Action.Home -> put("home", true)
-            is Action.Scroll -> put("scroll", if (a.down) "down" else "up")
+            is Action.Scroll -> put("scroll", a.within?.let { JSONObject().put("dir", a.dir.key).put("in", selectorJson(it)) } ?: a.dir.key)
             is Action.Wait -> put("wait", a.ms)
+            is Action.Input -> put("input", if (a.into == null && !a.enter) a.text else JSONObject().apply {
+                put("text", a.text)
+                a.into?.let { put("into", selectorJson(it)) }
+                if (a.enter) put("enter", true)
+            })
+            is Action.LongPress -> put("longPress", selectorJson(a.target))
+            is Action.Drag -> put("drag", JSONObject().put("from", selectorJson(a.from)).put("to", selectorJson(a.to)))
         }
         if (t.scrollToFind) put("scrollToFind", true)
+        if (t.swipeToFind) put("swipeToFind", true)
         if (t.tryEach) put("tryEach", true)
         t.to?.let { put("to", pathsJson(it)) }
         if (t.then.isNotEmpty()) put("then", JSONArray().apply {
@@ -595,6 +663,7 @@ object MachineJson {
                 if (s.uses > 0) put("uses", s.uses)
                 if (s.fails > 0) put("fails", s.fails)
                 if (s.wrong > 0) put("wrong", s.wrong)
+                if (s.skips > 0) put("skips", s.skips)
                 s.last?.let { put("last", it) }
             })
         }

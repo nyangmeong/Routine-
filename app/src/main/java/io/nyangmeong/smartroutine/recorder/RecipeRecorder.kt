@@ -8,6 +8,7 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import io.nyangmeong.smartroutine.SrLog
 import io.nyangmeong.smartroutine.entry.ShortcutPublisher
+import io.nyangmeong.smartroutine.recipe.Action.Scroll.Dir
 import io.nyangmeong.smartroutine.recipe.MachineJson
 import io.nyangmeong.smartroutine.recipe.RecipeRepository
 import io.nyangmeong.smartroutine.recipe.RecordToV3
@@ -40,7 +41,11 @@ import java.util.Locale
  * - 휴대폰 뒤로가기(제스처·버튼)는 접근성 이벤트가 없다 (키를 받으려면 모든 키 입력을 보는 권한이 필요해 쓰지 않음).
  *   그래서 앞에서 본 화면으로 돌아가면 카드의 맨 앞에 '뒤로'를 둬서 고르게 한다 → back 단계
  *
- * 한 번 녹화로는 알 수 없는 것(가끔만 나오는 동의 화면, 업데이트 안내)은 ifSeen으로 손으로 넣거나 AI 복구로 보완한다.
+ * - 넘겨서 화면(탭 페이지)이 바뀌면 카드에 넘기기 항목이 나온다. 가로 목록(카드 줄)을 넘긴 뒤 누르면 그 누르기에 swipeToFind
+ * - 글자를 치면(TYPE_VIEW_TEXT_CHANGED) 마지막 글자로 input 전이(비밀번호 칸은 기록하지 않음). 길게 누르면 longPress
+ * - 같은 글자의 버튼이 여럿이면(카드마다 '받기') 그 카드 안의 한 번만 나오는 글자를 near로
+ *
+ * 한 번 녹화로는 알 수 없는 것(가끔만 나오는 동의 화면, 업데이트 안내)은 AI가 찾은 길을 배우거나 편집 화면에서 보완한다.
  * 글자도 id도 없는 요소(게임 화면 등)는 className만 남기고 "_note"로 표시한다.
  */
 class RecipeRecorder(private val service: RoutineAccessibilityService) {
@@ -55,6 +60,16 @@ class RecipeRecorder(private val service: RoutineAccessibilityService) {
         const val QUIET_MS = 3_000L
         const val ASKED_NOTE = "녹화 때 클릭 신호가 없어 직접 고른 항목"
         const val BACK_CHOICE = "뒤로 (휴대폰 뒤로가기)"
+        const val ENTER_CHOICE = "키보드의 완료·검색 키"
+        /** 넘기기 항목 (카드) → 방향 */
+        val SWIPE_CHOICES = linkedMapOf(
+            "옆으로 넘김 (다음 페이지)" to io.nyangmeong.smartroutine.recipe.Action.Scroll.Dir.NEXT,
+            "옆으로 넘김 (이전 페이지)" to io.nyangmeong.smartroutine.recipe.Action.Scroll.Dir.PREV,
+            "아래로 넘김" to io.nyangmeong.smartroutine.recipe.Action.Scroll.Dir.DOWN,
+            "위로 넘김" to io.nyangmeong.smartroutine.recipe.Action.Scroll.Dir.UP,
+        )
+        /** 넘긴 뒤 이 시간 안에 화면이 바뀌면 넘겨서 바뀐 것일 수 있다 */
+        const val SWIPE_RECENT_MS = 4_000L
     }
 
     private sealed class Rec {
@@ -63,9 +78,16 @@ class RecipeRecorder(private val service: RoutineAccessibilityService) {
             val target: Selector, val scroll: Boolean, val note: String?, val desc: String, val before: RecordToV3.Screen?,
             /** 글자 없는 같은 id 요소 중 하나: 실행 때 도착할 때까지 차례로 */
             val tryEach: Boolean = false,
+            /** 누르기 전에 가로 목록을 넘김 */
+            val swipe: Boolean = false,
+            val long: Boolean = false,
         ) : Rec()
         /** 휴대폰 뒤로가기 (카드에서 고름) */
         data class Back(val before: RecordToV3.Screen?) : Rec()
+        /** 넘겨서 화면이 바뀜 (카드에서 고름) */
+        data class Swipe(val dir: io.nyangmeong.smartroutine.recipe.Action.Scroll.Dir, val before: RecordToV3.Screen?) : Rec()
+        /** 글자 넣기 (치는 동안 마지막 글자로 고쳐 씀) */
+        data class Input(val text: String, val into: Selector?, val enter: Boolean, val before: RecordToV3.Screen?) : Rec()
     }
 
     private fun recScreen(snap: ScreenSnapshot) = RecordToV3.Screen(ScreenView.of(snap), ScreenPrint.of(snap).hint().name)
@@ -80,6 +102,15 @@ class RecipeRecorder(private val service: RoutineAccessibilityService) {
     private var startedAt = 0L
     private var lastTapAt = 0L
     private var scrolledSinceTap = false
+    /** 마지막 기록 뒤 사용자가 가로 목록을 넘김 */
+    private var swipedSinceTap = false
+    /** 마지막으로 넘긴 시각(벽시계)과 방향 (카드에서 맨 앞에 둘 넘기기 항목) */
+    private var lastSwipeAt = 0L
+    private var lastSwipeDir: io.nyangmeong.smartroutine.recipe.Action.Scroll.Dir? = null
+    /** 지금 글자를 넣고 있는 input 기록의 자리와 칸 (다른 칸이면 새 기록) */
+    private var inputAt = -1
+    private var inputField: String? = null
+    private var passwordNoted = false
     private var lastSnapshot: ScreenSnapshot? = null
 
     /** 최근 화면들과 다 읽은 시각(uptime). 누른 순간보다 먼저 읽은 것을 "누르기 직전 화면"으로 고른다 */
@@ -115,6 +146,12 @@ class RecipeRecorder(private val service: RoutineAccessibilityService) {
             currentPkg = null
             lastTapAt = 0L
             scrolledSinceTap = false
+            swipedSinceTap = false
+            lastSwipeAt = 0L
+            lastSwipeDir = null
+            inputAt = -1
+            inputField = null
+            passwordNoted = false
             lastSnapshot = null
             history.clear()
             visitedScreens.clear()
@@ -216,12 +253,29 @@ class RecipeRecorder(private val service: RoutineAccessibilityService) {
                 val big = r.height() >= service.resources.displayMetrics.heightPixels * 0.4
                 val dy = event.scrollDeltaY
                 val moved = dy != 0 && dy != -1 // -1 = 이동량 정보 없음
-                if (big && moved) synchronized(lock) {
-                    if (pkg == currentPkg && !scrolledSinceTap) SrLog.d(TAG, "사용자 스크롤 감지 (dy=$dy, ${event.className})")
-                    if (pkg == currentPkg) scrolledSinceTap = true
+                val dx = event.scrollDeltaX
+                val side = dx != 0 && dx != -1 && (dy == 0 || dy == -1)
+                if (pkg == currentPkg) synchronized(lock) {
+                    if (big && moved) {
+                        if (!scrolledSinceTap) SrLog.d(TAG, "사용자 스크롤 감지 (dy=$dy, ${event.className})")
+                        scrolledSinceTap = true
+                        lastSwipeAt = System.currentTimeMillis()
+                        lastSwipeDir = if (dy > 0) Dir.DOWN else Dir.UP
+                    } else if (side) {
+                        // 가로 목록: 카드 줄·배너를 넘긴 뒤 누르면 실행 때도 넘겨서 찾는다. 자동으로 넘어가는 배너도 잡히지만
+                        // swipeToFind는 요소가 안 보일 때만 쓰므로 해가 없다
+                        if (!swipedSinceTap) SrLog.d(TAG, "가로 넘기기 감지 (dx=$dx, 높이 ${r.height()}, ${event.className})")
+                        swipedSinceTap = true
+                        if (big) {
+                            lastSwipeAt = System.currentTimeMillis()
+                            lastSwipeDir = if (dx > 0) Dir.NEXT else Dir.PREV
+                        }
+                    }
                 }
             }
-            AccessibilityEvent.TYPE_VIEW_CLICKED -> onClicked(pkg, event)
+            AccessibilityEvent.TYPE_VIEW_CLICKED -> onClicked(pkg, event, long = false)
+            AccessibilityEvent.TYPE_VIEW_LONG_CLICKED -> onClicked(pkg, event, long = true)
+            AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED -> onTextChanged(pkg, event)
         }
     }
 
@@ -231,12 +285,50 @@ class RecipeRecorder(private val service: RoutineAccessibilityService) {
         lastRecordAt = System.currentTimeMillis()
         steps += Rec.Launch(pkg)
         scrolledSinceTap = false
+        swipedSinceTap = false
+        inputAt = -1
         SrLog.i(TAG, "기록: launch $pkg")
     }
 
-    private fun onClicked(pkg: String, event: AccessibilityEvent) {
+    /**
+     * 글자를 침: 같은 칸이면 마지막 기록을 고쳐 쓰고, 다른 칸이면 새 기록. 칸은 안정적인 id가 있으면 그 id, 없으면
+     * 실행 때 "지금 입력 중인 칸"을 쓴다. 비밀번호 칸은 기록하지 않는다(파일에 남지 않게)
+     */
+    private fun onTextChanged(pkg: String, event: AccessibilityEvent) {
+        if (pkg != currentPkg) return
+        if (event.isPassword) {
+            if (!passwordNoted) {
+                passwordNoted = true
+                SrLog.i(TAG, "비밀번호 칸은 녹화하지 않음")
+                Notifier.info(service, "비밀번호는 녹화하지 않습니다", "비밀번호 칸에 친 글자는 레시피에 저장되지 않습니다.")
+            }
+            return
+        }
+        val node = event.source
+        val text = node?.text?.toString() ?: event.text?.joinToString("").orEmpty()
+        val field = node?.let { "${it.viewIdResourceName}|${Rect().also(it::getBoundsInScreen).toShortString()}" }
+        val id = node?.viewIdResourceName.orEmpty().takeIf { it.isNotEmpty() && Selector.isStableId(it) }
+        synchronized(lock) {
+            lastRecordAt = System.currentTimeMillis()
+            val cur = steps.getOrNull(inputAt) as? Rec.Input
+            if (cur != null && inputField == field && inputAt == steps.lastIndex) {
+                steps[inputAt] = cur.copy(text = text)
+                return
+            }
+            val snap = history.lastOrNull()?.snap
+            val screen = snap?.takeIf { it.foregroundPackage == pkg }?.let(::recScreen)
+            steps += Rec.Input(text, id?.let { Selector(resourceId = it) }, false, screen)
+            inputAt = steps.lastIndex
+            inputField = field
+            SrLog.i(TAG, "기록: 글자 넣기 (칸 ${id ?: "입력 중인 칸"}) 화면=${screen?.name}")
+        }
+    }
+
+    private fun onClicked(pkg: String, event: AccessibilityEvent, long: Boolean) {
         if (pkg != currentPkg) onAppShown(pkg)
         val node = event.source
+        // 입력 중인 칸을 다시 누른 것은 글자 넣기의 일부
+        if (!long && node?.isEditable == true && (steps.lastOrNull() as? Rec.Input) != null) return
         val (selector, note0, desc, fromChild) = selectorFor(node, event)
         var target = selector
         var note = note0
@@ -259,14 +351,58 @@ class RecipeRecorder(private val service: RoutineAccessibilityService) {
                     // 글자 없는 같은 id 아이콘: 몇 번째인지는 목록이 움직이면 달라진다 → 실행 때 녹화한 자리를 먼저, 안 되면 차례로
                     tryEach = true
                     note = tryEachNote(selector, matches.size)
+                } else if (matches.size > 1 && idx >= 0) {
+                    // 같은 글자의 버튼이 여럿(카드마다 '받기'): 몇 번째보다 그 카드 안의 글자가 덜 바뀐다
+                    nearFor(node, selector, snap, r)?.let { target = it }
                 }
             }
             // 누르기 직전 화면 (0.4초마다 읽어 둔 것). 누른 뒤 화면은 이미 바뀌었을 수 있다(탭 선택 등)
             val screen = snap?.takeIf { it.foregroundPackage == pkg }?.let(::recScreen)
-            steps += Rec.Tap(target, scrolledSinceTap, note, desc, screen, tryEach)
-            SrLog.i(TAG, "기록: tap ${target.toJson()} scroll=$scrolledSinceTap tryEach=$tryEach ${note ?: ""} ($desc) 화면=${screen?.name}")
+            steps += Rec.Tap(target, scrolledSinceTap, note, desc, screen, tryEach, swipedSinceTap, long)
+            SrLog.i(TAG, "기록: ${if (long) "longPress" else "tap"} ${target.toJson()} scroll=$scrolledSinceTap swipe=$swipedSinceTap tryEach=$tryEach ${note ?: ""} ($desc) 화면=${screen?.name}")
             scrolledSinceTap = false
+            swipedSinceTap = false
+            inputAt = -1
             lastTapAt = System.currentTimeMillis()
+        }
+    }
+
+    /**
+     * 같은 글자의 버튼이 여럿일 때: 누른 요소의 조상을 안쪽부터 올라가며, 그 안에서 화면에 한 번만 나오는 글자(숫자 없음)를 찾아
+     * near로. 그 조건으로 찾은 첫 요소가 누른 자리일 때만 쓴다 (아니면 몇 번째(index) 그대로)
+     */
+    private fun nearFor(node: AccessibilityNodeInfo, sel: Selector, snap: ScreenSnapshot, at: Rect): Selector? {
+        val label = sel.textAny.firstOrNull() ?: sel.textContains.firstOrNull()
+        var anc: AccessibilityNodeInfo? = node.parent
+        var depth = 0
+        while (anc != null && depth < 5) {
+            val texts = mutableListOf<String>()
+            collectAllLabels(anc, 0, texts)
+            val anchor = texts.firstOrNull { t ->
+                t != label && t.length in 2..30 && t.none(Char::isDigit) && '\n' !in t &&
+                    snap.findAll(Selector(textAny = listOf(t))).size == 1
+            }
+            if (anchor != null) {
+                val cand = sel.copy(index = 0, near = Selector(textAny = listOf(anchor)))
+                val first = snap.find(cand)
+                if (first != null && at.contains(first.bounds.centerX(), first.bounds.centerY())) {
+                    SrLog.d(TAG, "같은 글자 버튼 ${snap.findAll(sel.copy(index = 0)).size}개 → '$anchor' 옆의 것")
+                    return cand
+                }
+            }
+            anc = anc.parent
+            depth++
+        }
+        return null
+    }
+
+    private fun collectAllLabels(node: AccessibilityNodeInfo, depth: Int, out: MutableList<String>) {
+        if (depth > 6 || out.size >= 30) return
+        for (i in 0 until node.childCount) {
+            val c = node.getChild(i) ?: continue
+            val t = c.text?.toString()?.trim().orEmpty().ifEmpty { c.contentDescription?.toString()?.trim().orEmpty() }
+            if (t.isNotEmpty()) out += t
+            collectAllLabels(c, depth + 1, out)
         }
     }
 
@@ -365,7 +501,9 @@ class RecipeRecorder(private val service: RoutineAccessibilityService) {
         if (popupClosed && !popupUnrecorded) return
         // 앱을 켠 직후 닫힌 팝업(스플래시 등)은 누른 게 아니다
         if (popupUnrecorded && steps.lastOrNull() is Rec.Launch && System.currentTimeMillis() - lastRecordAt < QUIET_MS) return
-        if (!popupUnrecorded && System.currentTimeMillis() - lastRecordAt < QUIET_MS) return
+        // 글자를 치고 나서는 짧게만 (완료·검색 키로 화면이 바뀜)
+        val quiet = if (steps.lastOrNull() is Rec.Input) 300L else QUIET_MS
+        if (!popupUnrecorded && System.currentTimeMillis() - lastRecordAt < quiet) return
         val before = ScreenPrint.of(prev)
         val after = ScreenPrint.of(snap)
         // 구조(액티비티·제목·탭·팝업)가 바뀐 것만. 내용만 바뀐 것은 스크롤·로딩일 수 있다
@@ -378,9 +516,17 @@ class RecipeRecorder(private val service: RoutineAccessibilityService) {
         val backLike = popupClosed || visitedScreens.toList().dropLast(1).any { it.sameScreen(after.hint()) }
         // 팝업이 닫혔으면 팝업에 있던 항목 전부(닫힌 뒤 화면에 같은 글자가 있어도: 재생목록의 '셔플' 버튼 등)
         val buttons = shownPopup?.let { popupButtons(it) }?.takeIf { it.isNotEmpty() } ?: vanishedButtons(prev, snap)
-        val items = (if (backLike) listOf(BACK_CHOICE) else emptyList()) + buttons
+        // 넘겨서 바뀌었을 수 있으면 그 방향을 맨 앞에. 글자를 넣은 뒤면 완료·검색 키
+        val swiped = recentSwipe()
+        val lastInput = steps.lastOrNull() as? Rec.Input
+        val swipeFirst = SWIPE_CHOICES.entries.firstOrNull { it.value == swiped }?.key
+        val items = listOfNotNull(swipeFirst) +
+            (if (lastInput != null && !lastInput.enter) listOf(ENTER_CHOICE) else emptyList()) +
+            (if (backLike) listOf(BACK_CHOICE) else emptyList()) + buttons +
+            SWIPE_CHOICES.keys.filter { it != swipeFirst }
         SrLog.i(TAG, "누르기 기록 없이 화면이 바뀜: ${before.name} → ${after.name}, 후보 $items")
-        if (items.isEmpty()) return
+        // 넘기기 항목만 있으면(누를 것도 뒤로도 아님) 넘긴 것을 봤을 때만 묻는다 (저절로 바뀌는 화면까지 묻지 않게)
+        if (buttons.isEmpty() && !backLike && swiped == null && (lastInput == null || lastInput.enter)) return
         val at = steps.size
         // 팝업 안에서 누른 것이면 팝업이 출발 화면
         val screen = recScreen(shownPopup ?: prev)
@@ -400,6 +546,22 @@ class RecipeRecorder(private val service: RoutineAccessibilityService) {
                     SrLog.i(TAG, "기록(직접 고름): 뒤로 (화면 ${screen.name})")
                     return@synchronized
                 }
+                if (picked == ENTER_CHOICE) {
+                    val i = steps.indexOfLast { it is Rec.Input }
+                    (steps.getOrNull(i) as? Rec.Input)?.let { steps[i] = it.copy(enter = true) }
+                    lastRecordAt = System.currentTimeMillis()
+                    SrLog.i(TAG, "기록(직접 고름): 글자 넣기 뒤 완료 키")
+                    return@synchronized
+                }
+                SWIPE_CHOICES[picked]?.let { dir ->
+                    steps.add(at.coerceAtMost(steps.size), Rec.Swipe(dir, screen))
+                    tapCount++
+                    swipedSinceTap = false
+                    scrolledSinceTap = false
+                    lastRecordAt = System.currentTimeMillis()
+                    SrLog.i(TAG, "기록(직접 고름): 넘기기 ${dir.key} (화면 ${screen.name})")
+                    return@synchronized
+                }
                 val target = Selector(textAny = listOf(picked))
                 steps.add(at.coerceAtMost(steps.size), Rec.Tap(target, false, ASKED_NOTE, "'$picked'", screen))
                 tapCount++
@@ -408,6 +570,9 @@ class RecipeRecorder(private val service: RoutineAccessibilityService) {
             }
         }
     }
+
+    /** 방금([SWIPE_RECENT_MS] 안) 사용자가 넘긴 방향 */
+    private fun recentSwipe() = lastSwipeDir?.takeIf { System.currentTimeMillis() - lastSwipeAt < SWIPE_RECENT_MS }
 
     /**
      * 구조는 그대로인데 위쪽의 한 번만 나오는 글자(id 있음)가 바뀜: 클릭 신호를 안 보내는 글자 없는 아이콘을 누른 것일 수 있다
@@ -432,13 +597,20 @@ class RecipeRecorder(private val service: RoutineAccessibilityService) {
         val old = RecordToV3.onceText(pv, changed)
         val new = RecordToV3.onceText(nv, changed)
         val choices = groups.take(3).associate { (id, els) -> "글자 없는 '${id.substringAfter(":id/")}' ${els.size}개 중 하나" to (id to els.size) }
+        // 넘겨서 내용이 바뀌었을 수도 (같은 화면 안이라 전이는 안 만들고 다음 누르기를 넘겨서 찾게)
+        val swipeChoice = "옆으로 넘김 (같은 화면에서)".takeIf { recentSwipe() != null }
         SrLog.i(TAG, "누르기 기록 없이 내용이 바뀜: '$old' → '$new' (${changed.substringAfter(":id/")}), 후보 ${choices.keys}")
         val at = steps.size
         val screen = recScreen(prev)
         asking = true
-        service.overlay.ask("방금 무엇을 눌렀나요?\n(이 앱은 누른 것을 알려 주지 않아요: '$old' → '$new')", choices.keys.toList(), "아무것도 안 누름 (저절로 바뀜)") { picked ->
+        service.overlay.ask("방금 무엇을 눌렀나요?\n(이 앱은 누른 것을 알려 주지 않아요: '$old' → '$new')", listOfNotNull(swipeChoice) + choices.keys, "아무것도 안 누름 (저절로 바뀜)") { picked ->
             synchronized(lock) {
                 asking = false
+                if (picked != null && picked == swipeChoice) {
+                    swipedSinceTap = true
+                    SrLog.i(TAG, "질문: 옆으로 넘김 (다음 누르기를 넘겨서 찾게)")
+                    return@synchronized
+                }
                 val (id, n) = picked?.let(choices::get) ?: run {
                     SrLog.i(TAG, "질문: 고르지 않음")
                     return@synchronized
@@ -480,9 +652,9 @@ class RecipeRecorder(private val service: RoutineAccessibilityService) {
     /** 녹화 결과 → v3 레시피. 누르기가 없으면 null */
     private fun buildJson(): Pair<io.nyangmeong.smartroutine.recipe.Machine, String>? {
         val taps = steps.count { it is Rec.Tap }
-        if (taps == 0) return null
+        if (steps.none { it !is Rec.Launch }) return null
         // 마지막에 연 앱만 남기고, 누르기 없이 지나간 앱(런처에서 잠깐 거친 앱 등)은 뺀다
-        val cleaned = steps.filterIndexed { i, s -> s !is Rec.Launch || steps.getOrNull(i + 1).let { it is Rec.Tap || it is Rec.Back } }
+        val cleaned = steps.filterIndexed { i, s -> s !is Rec.Launch || steps.getOrNull(i + 1).let { it != null && it !is Rec.Launch } }
         val now = Date()
         val id = "rec_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(now)
         val firstPkg = (cleaned.firstOrNull { it is Rec.Launch } as? Rec.Launch)?.pkg
@@ -491,8 +663,10 @@ class RecipeRecorder(private val service: RoutineAccessibilityService) {
         val recSteps = cleaned.map { s ->
             val st = when (s) {
                 is Rec.Launch -> RecordToV3.Step(RecordToV3.Act.Launch(s.pkg, fresh = first), null)
-                is Rec.Tap -> RecordToV3.Step(RecordToV3.Act.Tap(s.target, s.scroll, s.note, s.tryEach), s.before)
+                is Rec.Tap -> RecordToV3.Step(RecordToV3.Act.Tap(s.target, s.scroll, s.note, s.tryEach, s.swipe, s.long), s.before)
                 is Rec.Back -> RecordToV3.Step(RecordToV3.Act.Back, s.before)
+                is Rec.Swipe -> RecordToV3.Step(RecordToV3.Act.Scroll(s.dir, null), s.before)
+                is Rec.Input -> RecordToV3.Step(RecordToV3.Act.Input(s.text, s.into, s.enter), s.before)
             }
             first = false
             st
@@ -503,7 +677,14 @@ class RecipeRecorder(private val service: RoutineAccessibilityService) {
         val verify = if (endsWithAsked) null else verifyCandidate()
         val end = lastSnapshot?.takeIf { it.foregroundPackage == currentPkg }?.let(::recScreen)
         val goal = "녹화로 만든 레시피: $appName 에서 " +
-            cleaned.filter { it !is Rec.Launch }.joinToString(" → ") { if (it is Rec.Tap) it.desc else "뒤로" } + " 순서로 누른다"
+            cleaned.filter { it !is Rec.Launch }.joinToString(" → ") {
+                when (it) {
+                    is Rec.Tap -> it.desc + if (it.long) " 길게" else ""
+                    is Rec.Swipe -> "넘기기"
+                    is Rec.Input -> "글자 넣기"
+                    else -> "뒤로"
+                }
+            } + " 순서로 누른다"
         val r = RecordToV3.build(id, "녹화 ${SimpleDateFormat("MM-dd HH:mm", Locale.KOREA).format(now)} ($appName)", goal, recSteps, end, verify)
         r.notes.forEach { SrLog.i(TAG, "녹화 → v3: $it") }
         val m = r.machine

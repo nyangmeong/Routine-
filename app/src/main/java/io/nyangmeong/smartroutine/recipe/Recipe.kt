@@ -90,6 +90,8 @@ data class NotifyTexts(val success: String? = null, val fail: String? = null, va
  *               ":id/" 없이 "btn"만 적으면 끝부분만 비교
  * - className: 클래스 이름 끝부분 비교 (예: "Button")
  * - index: 매치된 요소가 여러 개일 때 몇 번째를 쓸지 (0부터, 기본 0)
+ * - near: 이 조건의 요소와 같은 묶음(카드·줄) 안에 있는 것만. 같은 글자의 버튼이 여럿일 때('받기'가 카드마다) 어느 카드인지로 고른다.
+ *         화면 트리에서 둘의 가장 가까운 공통 부모 안에 다른 후보가 없으면 같은 묶음. 상태 조건(seen)에서는 보지 않는다
  */
 data class Selector(
     val textAny: List<String> = emptyList(),
@@ -97,6 +99,7 @@ data class Selector(
     val resourceId: String? = null,
     val className: String? = null,
     val index: Int = 0,
+    val near: Selector? = null,
 ) {
     fun isEmpty() = textAny.isEmpty() && textContains.isEmpty() && resourceId == null && className == null
 
@@ -136,6 +139,7 @@ data class Selector(
         resourceId?.let { put("resourceId", it) }
         className?.let { put("className", it) }
         if (index != 0) put("index", index)
+        near?.let { n -> put("near", if (n.textAny.size == 1 && n.textContains.isEmpty() && n.resourceId == null && n.className == null && n.index == 0 && n.near == null) n.textAny[0] else n.toJson()) }
     }
 
     companion object {
@@ -174,6 +178,12 @@ data class Selector(
                 resourceId = o.optString("resourceId").ifBlank { null },
                 className = o.optString("className").ifBlank { null },
                 index = o.optInt("index", 0),
+                near = when (val n = o.opt("near")) {
+                    null -> null
+                    is String -> Selector(textAny = listOf(n))
+                    is JSONObject -> fromJson(n)
+                    else -> throw RecipeFormatException("near는 글자나 찾기 조건")
+                },
             )
             if (s.isEmpty()) throw RecipeFormatException("target에 조건이 하나도 없음")
             return s
@@ -186,6 +196,7 @@ data class Selector(
         resourceId?.let { add("id='$it'") }
         className?.let { add("class='$it'") }
         if (index != 0) add("index=$index")
+        near?.let { add("near=$it") }
     }.joinToString(", ", "{", "}")
 }
 

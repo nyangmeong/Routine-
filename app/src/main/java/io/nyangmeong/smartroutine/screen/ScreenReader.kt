@@ -21,6 +21,12 @@ data class UiElement(
     val bounds: Rect,
     /** 선택된 탭·항목 (화면 지문에서 "지금 어느 탭인지"를 가른다) */
     val selected: Boolean = false,
+    /** 부모 요소의 [index] (보이지 않는 부모는 건너뛴 가장 가까운 보이는 조상, 없으면 -1). 같은 카드 안인지 볼 때 */
+    val parent: Int = -1,
+    /** 입력칸 */
+    val editable: Boolean = false,
+    /** 지금 입력 중인 칸 */
+    val focused: Boolean = false,
 ) {
     /** 한 줄 요약. 덤프 파일과 (나중에) AI 프롬프트에서 같은 형식을 쓴다. */
     fun toLine(): String = buildString {
@@ -67,7 +73,14 @@ data class ScreenSnapshot(
         meaningful().forEach { append(it.toLine()).append('\n') }
     }
 
-    fun findAll(selector: Selector): List<UiElement> = elements.filter { matches(it, selector) }
+    fun findAll(selector: Selector): List<UiElement> {
+        val base = elements.filter { matches(it, selector) }
+        val near = selector.near ?: return base
+        val anchors = findAll(near.copy(index = 0)).map { it.index }
+        // 묶음이 작은 것(기준 요소와 가장 가까운 것)부터
+        val byIndex = base.associateBy { it.index }
+        return NearMatch.filter(base.map { it.index }, anchors) { i -> elements.getOrNull(i)?.parent ?: -1 }.mapNotNull(byIndex::get)
+    }
 
     fun find(selector: Selector): UiElement? = findAll(selector).getOrNull(selector.index)
 
@@ -145,7 +158,7 @@ object ScreenReader {
         }
 
         val elements = mutableListOf<UiElement>()
-        for (root in roots) collect(root, elements)
+        for (root in roots) collect(root, -1, elements)
         val pkg = roots.firstOrNull()?.packageName?.toString()
         return ScreenSnapshot(
             foregroundPackage = pkg,
@@ -156,9 +169,11 @@ object ScreenReader {
         )
     }
 
-    private fun collect(node: AccessibilityNodeInfo, out: MutableList<UiElement>) {
+    private fun collect(node: AccessibilityNodeInfo, parent: Int, out: MutableList<UiElement>) {
         if (out.size >= MAX_NODES) return
+        var me = parent
         if (node.isVisibleToUser) {
+            me = out.size
             val r = Rect()
             node.getBoundsInScreen(r)
             out += UiElement(
@@ -173,11 +188,42 @@ object ScreenReader {
                 scrollable = node.isScrollable,
                 bounds = r,
                 selected = node.isSelected,
+                parent = parent,
+                editable = node.isEditable,
+                focused = node.isFocused,
             )
         }
         for (i in 0 until node.childCount) {
-            node.getChild(i)?.let { collect(it, out) }
+            node.getChild(i)?.let { collect(it, me, out) }
         }
+    }
+}
+
+/**
+ * [Selector.near] 계산 (안드로이드 객체 없이 단위 테스트). 후보마다 가장 가까운 기준 요소와의 공통 부모를 찾고,
+ * 그 공통 부모 아래에 다른 후보가 없으면 같은 묶음(카드)으로 본다. 묶음이 작은(공통 부모가 깊은) 것부터.
+ */
+object NearMatch {
+    fun filter(cands: List<Int>, anchors: List<Int>, parentOf: (Int) -> Int): List<Int> {
+        if (anchors.isEmpty()) return emptyList()
+        fun chain(i: Int): List<Int> = generateSequence(i) { p -> parentOf(p).takeIf { it >= 0 } }.toList()
+        val chains = cands.associateWith { chain(it) }
+        val out = mutableListOf<Pair<Int, Int>>() // 후보, 공통 부모 깊이
+        for (c in cands) {
+            val cc = chains.getValue(c)
+            var best = -1
+            for (a in anchors) {
+                if (a == c) continue
+                val ac = chain(a).toSet()
+                val lca = cc.firstOrNull { it in ac } ?: continue
+                // 그 공통 부모 아래에 다른 후보가 있으면 이 기준 요소는 이 후보만의 것이 아니다
+                if (cands.any { o -> o != c && lca in chains.getValue(o) }) continue
+                val depth = cc.size - cc.indexOf(lca)
+                if (depth > best) best = depth
+            }
+            if (best >= 0) out += c to best
+        }
+        return out.sortedByDescending { it.second }.map { it.first }
     }
 }
 

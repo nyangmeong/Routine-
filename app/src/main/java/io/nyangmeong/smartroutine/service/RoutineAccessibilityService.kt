@@ -244,6 +244,64 @@ class RoutineAccessibilityService : AccessibilityService() {
         return ok
     }
 
+    /**
+     * 입력칸에 글자를 바로 넣는다(ACTION_SET_TEXT, 키보드로 치지 않음). 입력칸이 아니면 안쪽 입력칸을 찾는다.
+     * [enter]면 넣은 뒤 키보드의 완료·검색 키(ACTION_IME_ENTER)
+     */
+    fun setText(element: UiElement, text: String, enter: Boolean): Boolean {
+        val node = findEditable(element.node, 0) ?: element.node
+        node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+        val args = android.os.Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text) }
+        val ok = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        SrLog.d(TAG, "setText(${text.length}자, editable=${node.isEditable}) → $ok (${element.toLine()})")
+        if (!ok) return false
+        if (enter) {
+            val e = node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+            SrLog.d(TAG, "setText: 키보드 완료 키 → $e")
+            if (!e) return false
+        }
+        return true
+    }
+
+    private fun findEditable(n: AccessibilityNodeInfo, depth: Int): AccessibilityNodeInfo? {
+        if (n.isEditable) return n
+        if (depth > 3) return null
+        for (i in 0 until n.childCount) n.getChild(i)?.let { c -> findEditable(c, depth + 1)?.let { return it } }
+        return null
+    }
+
+    /** 길게 누르기: 요소나 가까운 부모의 ACTION_LONG_CLICK, 안 되면 그 자리를 0.8초 누름 */
+    suspend fun longPress(element: UiElement): Boolean {
+        var n: AccessibilityNodeInfo? = element.node
+        var depth = 0
+        while (n != null && !n.isLongClickable && depth < 6) {
+            n = n.parent
+            depth++
+        }
+        if (n != null && n.isLongClickable && n.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK)) {
+            SrLog.d(TAG, "longPress: ACTION_LONG_CLICK on ${if (depth == 0) "self" else "parent+$depth"} (${element.toLine()})")
+            return true
+        }
+        val b = element.bounds
+        if (b.isEmpty) return false
+        val path = Path().apply { moveTo(b.exactCenterX(), b.exactCenterY()) }
+        val ok = dispatchGestureAwait(GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(path, 0L, 800L)).build())
+        SrLog.d(TAG, "longPress: 0.8초 누르기 제스처 → $ok (${element.toLine()})")
+        return ok
+    }
+
+    /** 끌기: [from] 가운데를 0.6초 누르고 있다가 [to] 가운데로 0.8초 동안 옮긴다 */
+    suspend fun drag(from: UiElement, to: UiElement): Boolean {
+        val (x0, y0) = from.bounds.exactCenterX() to from.bounds.exactCenterY()
+        val (x1, y1) = to.bounds.exactCenterX() to to.bounds.exactCenterY()
+        val hold = GestureDescription.StrokeDescription(Path().apply { moveTo(x0, y0); lineTo(x0 + 1f, y0) }, 0L, 600L, true)
+        val move = hold.continueStroke(Path().apply { moveTo(x0 + 1f, y0); lineTo(x1, y1) }, 0L, 800L, false)
+        val ok = dispatchGestureAwait(GestureDescription.Builder().addStroke(hold).build()) &&
+            dispatchGestureAwait(GestureDescription.Builder().addStroke(move).build())
+        SrLog.d(TAG, "drag (${from.toLine()}) → (${to.toLine()}) → $ok")
+        return ok
+    }
+
     fun back(): Boolean = performGlobalAction(GLOBAL_ACTION_BACK).also { SrLog.d(TAG, "back → $it") }
 
     fun home(): Boolean = performGlobalAction(GLOBAL_ACTION_HOME).also { SrLog.d(TAG, "home → $it") }

@@ -259,7 +259,7 @@ class MachineActivity : ComponentActivity() {
                         when (tab) {
                             0 -> RouteTab(mm) { sheet = Sheet.T(it.id) }
                             1 -> {
-                                Hint("상자를 누르면 상태, 화살표 이름을 누르면 전이를 고칩니다. 실선 = 이동만, 점선 = 해야 함, 흐린 점선 = 모름. 굵은 선 = 기본 경로")
+                                Hint("상자를 누르면 상태, 화살표 이름을 누르면 전이를 고칩니다. 실선 = 이동, 점선 = 할 일, 흐린 점선 = 미확인. 굵은 선 = 기본 경로")
                                 // 화면 너비에 맞추고, 한 줄에 상자가 많으면 옆으로 넘겨 봄
                                 BoxWithConstraints(Modifier.fillMaxWidth()) {
                                     val w = maxOf(maxWidth.value.toInt(), machineDiagramWidth(mm))
@@ -323,7 +323,7 @@ class MachineActivity : ComponentActivity() {
             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error,
         )
         MachineJson.check(mm).forEach { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
-        Hint("실행할 때 고를 길입니다. 효과 칩을 누르면 바뀝니다(이동만 → 해야 함 → 모름). 효과 있는 기본 경로 전이는 건너뛰지 않는 이정표입니다.")
+        Hint("실행할 때 고를 길입니다. 오른쪽 칩을 누르면 바뀝니다(이동 → 할 일 → 미확인). 기본 경로의 '할 일'은 꼭 지나는 이정표이고, '이동'은 더 짧은 길이 있으면 건너뜁니다.")
         var n = 0
         route.lines.forEach { line ->
             if (!line.branch) n++
@@ -359,7 +359,7 @@ class MachineActivity : ComponentActivity() {
                     Text((no?.let { "$it. " } ?: "갈래 · ") + actionText(t) + if (milestone) " (이정표)" else "", style = MaterialTheme.typography.bodyLarge)
                     Text(
                         "${t.from.joinToString()} → ${t.to?.joinToString()?.ifEmpty { "화면 바뀜" } ?: "모름"} · ${byText(t)}" +
-                            (t.stats?.let { s -> " · 사용 ${s.uses}" + (if (s.fails > 0) ", 실패 ${s.fails}" else "") + (s.last?.let { ", $it" } ?: "") } ?: " · 아직 안 씀"),
+                            (t.stats?.let { s -> " · 사용 ${s.uses}" + (if (s.fails > 0) ", 실패 ${s.fails}" else "") + (if (s.skips > 0) ", 건너뜀 ${s.skips}" else "") + (s.last?.let { ", $it" } ?: "") } ?: " · 아직 안 씀"),
                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
@@ -377,9 +377,19 @@ class MachineActivity : ComponentActivity() {
 
     @Composable
     private fun TransitionSheet(mm: Machine, t: Transition, close: () -> Unit) {
-        val tap = t.action as? Action.Tap
-        var labels by remember(t) { mutableStateOf(tap?.target?.textAny?.joinToString(", ").orEmpty()) }
+        // 누를 요소가 있는 동작 (누르기·길게 누르기)
+        val target = (t.action as? Action.Tap)?.target ?: (t.action as? Action.LongPress)?.target
+        var labels by remember(t) { mutableStateOf(target?.textAny?.joinToString(", ").orEmpty()) }
         var scroll by remember(t) { mutableStateOf(t.scrollToFind) }
+        var swipe by remember(t) { mutableStateOf(t.swipeToFind) }
+        // 앱 실행 ↔ 링크로 열기: 링크를 넣으면 그 화면이 바로 열린다
+        val launch = t.action as? Action.Launch
+        val open = t.action as? Action.Open
+        var link by remember(t) { mutableStateOf(open?.url.orEmpty()) }
+        var fresh by remember(t) { mutableStateOf(launch?.fresh ?: true) }
+        val input = t.action as? Action.Input
+        var text by remember(t) { mutableStateOf(input?.text.orEmpty()) }
+        var enter by remember(t) { mutableStateOf(input?.enter ?: false) }
         var assume by remember(t) { mutableStateOf(t.assume) }
         var timeout by remember(t) { mutableStateOf((t.timeoutMs / 1000).toString()) }
         var confirmDel by remember { mutableStateOf(false) }
@@ -393,13 +403,28 @@ class MachineActivity : ComponentActivity() {
                 FilterChip(selected = effect == e, onClick = { apply(MachineEdit.setEffect(mm, t.id, e), "${t.id} 효과 ${e.key}") }, label = { Text(effectText(e)) })
             }
         }
-        Hint("이동만: 지름길로 건너뛰어도 됨. 해야 함: 기본 경로면 꼭 지남(이정표). 모름: AI가 만든 길, 다른 길이 없을 때만 씀")
+        Hint("이동: 화면만 옮겨 줌. 더 짧은 길이 있으면 건너뜀\n할 일: 꼭 해야 하는 동작. 기본 경로에 있으면 이정표라 건너뛰지 않음\n미확인: AI가 찾은 동작이라 할 일인지 아직 모름. 다른 길이 없을 때만 씀")
         HorizontalDivider()
-        if (tap != null) {
+        if (target != null) {
             OutlinedTextField(labels, { labels = it }, Modifier.fillMaxWidth(), label = { Text("누를 글자 (쉼표로 여러 개, 하나라도 맞으면)") })
-            val other = tap.target.copy(textAny = emptyList())
+            val other = target.copy(textAny = emptyList())
             if (other != Selector()) Hint("그 밖의 찾기 조건: ${other.toJson()}")
-            Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(scroll, { scroll = it }); Text("안 보이면 넘겨서 찾기") }
+            Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(scroll, { scroll = it }); Text("안 보이면 아래로 넘겨서 찾기") }
+            Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(swipe, { swipe = it }); Text("안 보이면 가로 목록을 옆으로 넘겨서 찾기") }
+        }
+        if (launch != null || open != null) {
+            OutlinedTextField(
+                link, { link = it.trim() }, Modifier.fillMaxWidth(), singleLine = true,
+                label = { Text("링크 (비우면 앱 첫 화면부터)") },
+            )
+            Hint("앱에서 '공유 → 링크 복사'한 주소를 넣으면 그 화면이 바로 열립니다.")
+            if (link.isEmpty()) Row(verticalAlignment = Alignment.CenterVertically) {
+                Checkbox(fresh, { fresh = it }); Text("앱을 새로 켜기 (끄면 떠 있던 화면 그대로)")
+            }
+        }
+        if (input != null) {
+            OutlinedTextField(text, { text = it }, Modifier.fillMaxWidth(), label = { Text("넣을 글자") })
+            Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(enter, { enter = it }); Text("넣은 뒤 완료·검색 키 누르기") }
         }
         if (t.to.orEmpty().any { mm.state(it)?.final != null }) {
             Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(assume, { assume = it }); Text("끝 표시를 못 봐도 화면이 반응하면 추정 성공") }
@@ -407,13 +432,26 @@ class MachineActivity : ComponentActivity() {
         OutlinedTextField(timeout, { timeout = it.filter(Char::isDigit) }, Modifier.fillMaxWidth(), label = { Text("기다릴 시간(초)") }, singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(onClick = {
-                val target = tap?.let { a ->
-                    val list = labels.split(',').map { it.trim() }.filter { it.isNotEmpty() }
-                    Action.Tap(a.target.copy(textAny = list))
+                val list = labels.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+                val pkg = launch?.packageName ?: open?.packageName
+                val action = when (val a = t.action) {
+                    is Action.Tap -> Action.Tap(a.target.copy(textAny = list))
+                    is Action.LongPress -> Action.LongPress(a.target.copy(textAny = list))
+                    is Action.Launch, is Action.Open -> when {
+                        link.isNotEmpty() -> Action.Open(link, pkg)
+                        pkg != null -> Action.Launch(pkg, fresh)
+                        else -> {
+                            toast("링크를 비우려면 열 앱을 알아야 합니다. JSON 탭에서 launch로 바꾸세요")
+                            return@Button
+                        }
+                    }
+                    is Action.Input -> a.copy(text = text, enter = enter)
+                    else -> a
                 }
                 val next = t.copy(
-                    action = target ?: t.action,
+                    action = action,
                     scrollToFind = scroll,
+                    swipeToFind = swipe,
                     assume = assume,
                     timeoutMs = (timeout.toLongOrNull()?.coerceIn(1, 600) ?: (t.timeoutMs / 1000)) * 1000,
                 )
@@ -531,9 +569,9 @@ class MachineActivity : ComponentActivity() {
     // ── 글자 ──
 
     private fun effectText(e: Effect) = when (e) {
-        Effect.NONE -> "이동만"
-        Effect.NEEDED -> "해야 함"
-        Effect.UNKNOWN -> "모름"
+        Effect.NONE -> "이동"
+        Effect.NEEDED -> "할 일"
+        Effect.UNKNOWN -> "미확인"
     }
 
     private fun byText(t: Transition) = when (t.by.key) { "record" -> "녹화"; "ai" -> "AI"; else -> "사용자" }
@@ -559,19 +597,34 @@ class MachineActivity : ComponentActivity() {
             s.sig?.let { "특징 ${it.f.size}개 (${it.n}번 봄)" },
             s.recentMs.takeIf { it > 0 }?.let { "최근 ${it / 1000}초" },
         )
-        return parts.joinToString(" · ").ifEmpty { if (s.final != null) "조건 없음 (반응이 있으면 추정)" else "진행 상태" }
+        return parts.joinToString(" · ").ifEmpty { if (s.final != null) "조건 없음 (반응이 있으면 추정)" else "진행 상태" } +
+            if (s.isBareFinal && s.sig != null) " · 녹화 끝 화면과 비교" else ""
     }
 
     private fun label(s: Selector) = s.textAny.firstOrNull()?.let { "'$it'" } ?: s.textContains.firstOrNull()?.let { "'$it…'" }
         ?: s.resourceId?.substringAfter(":id/")?.let { "id $it" } ?: s.className ?: "요소"
 
+    private fun findText(t: Transition) = (if (t.scrollToFind) " (아래로 넘겨서 찾음)" else "") + (if (t.swipeToFind) " (옆으로 넘겨서 찾음)" else "")
+
+    private fun nearText(s: Selector) = s.near?.let { " (${label(it)} 옆)" }.orEmpty()
+
     private fun actionText(t: Transition): String = when (val a = t.action) {
-        is Action.Tap -> label(a.target) + " 누르기" + (if (t.scrollToFind) " (넘겨서 찾음)" else "") + (if (t.tryEach) " (나올 때까지 차례로)" else "")
-        is Action.Launch -> "앱 실행 ${a.packageName}"
-        is Action.Open -> "링크 열기 ${a.url}"
+        is Action.Tap -> label(a.target) + nearText(a.target) + " 누르기" + findText(t) + (if (t.tryEach) " (나올 때까지 차례로)" else "")
+        is Action.LongPress -> label(a.target) + nearText(a.target) + " 길게 누르기" + findText(t)
+        is Action.Launch -> "앱 실행 ${appLabel(a.packageName)}" + if (!a.fresh) " (떠 있던 화면 그대로)" else ""
+        is Action.Open -> "링크로 열기 ${a.url}"
         Action.Back -> "뒤로"
         Action.Home -> "홈"
-        is Action.Scroll -> if (a.down) "아래로 넘기기" else "위로 넘기기"
+        is Action.Scroll -> when (a.dir) {
+            Action.Scroll.Dir.DOWN -> "아래로 넘기기"
+            Action.Scroll.Dir.UP -> "위로 넘기기"
+            Action.Scroll.Dir.NEXT -> "옆으로 넘기기"
+            Action.Scroll.Dir.PREV -> "옆으로 (이전) 넘기기"
+        } + (a.within?.let { " (${label(it)} 있는 목록)" } ?: "")
         is Action.Wait -> "${a.ms / 1000.0}초 기다리기"
+        is Action.Input -> "글자 넣기 '${a.text}'" + (a.into?.let { " (${label(it)} 칸)" } ?: "") + if (a.enter) " + 완료 키" else ""
+        is Action.Drag -> "${label(a.from)}을(를) ${label(a.to)}(으)로 끌기"
     }
+
+    private fun appLabel(pkg: String) = runCatching { packageManager.getApplicationLabel(packageManager.getApplicationInfo(pkg, 0)).toString() }.getOrDefault(pkg)
 }

@@ -89,10 +89,11 @@ class Recognizer(val m: Machine, private val salt: String = m.id) {
 
     /**
      * 형제(같은 부모의 자식, 또는 최상위끼리)의 sig에 있는 특징(버릴 것 빼고) 합: 이 상태 점수에서 무게 0.
-     * 형제와 같이 가진 특징은 둘을 가르지 못한다 (내용으로 나눈 형제는 머리·하단 탭이 같다)
+     * 형제와 같이 가진 특징은 둘을 가르지 못한다 (내용으로 나눈 형제는 머리·하단 탭이 같다).
+     * 조건 없는 끝 상태(`완료`)는 빼고 셈: 그 sig는 지나온 화면의 것이라 그 화면과 똑같고, 따로 화면 비교에만 쓴다
      */
     private val siblingShared: Map<String, Set<String>> = m.allStates.associate { s ->
-        val sibs = (s.parentPath?.let { m.state(it)?.children } ?: m.states).filter { it !== s }
+        val sibs = (s.parentPath?.let { m.state(it)?.children } ?: m.states).filter { it !== s && !it.isBareFinal }
         s.path to sibs.flatMap { sib -> sib.sig?.let { g -> g.f.keys.filter { g.kind(it) != Sig.Kind.DROP } }.orEmpty() }.toSet()
     }
 
@@ -104,38 +105,42 @@ class Recognizer(val m: Machine, private val salt: String = m.id) {
     /**
      * @param expected 방금 실행한 전이의 `to` (예상 상태 우선)
      * @param finals 끝 상태를 볼지 (마지막 이정표 뒤). `anytime` 끝 상태는 늘 본다
+     * @param bareFinals 조건 없는 끝 상태(화면 비교로만 알아봄)를 볼지. 기본은 [finals]와 같음
      * @param recent `recentMs` 안에 그 글자를 화면·토스트로 봤는지
      */
     fun recognize(
         v: ScreenView,
         expected: Collection<String> = emptyList(),
         finals: Boolean = true,
+        bareFinals: Boolean = finals,
         recent: (Selector, Long) -> Boolean = { _, _ -> false },
     ): Result {
         val feats = if (m.allStates.any { it.sig != null }) SigFeatures.of(v, salt).toSet() else emptySet()
         val out = mutableListOf<Cand>()
-        visit(m.states, m.app, 0, v, feats, finals, recent, expected, out)
+        visit(m.states, m.app, 0, v, feats, finals && bareFinals, finals, recent, expected, out)
         val (ends, others) = out.partition { it.s.final != null }
         return choose(ends.ifEmpty { others }, expected)
     }
 
     private fun visit(
-        states: List<MState>, parentApp: String?, depth: Int, v: ScreenView, feats: Set<String>, finals: Boolean,
+        states: List<MState>, parentApp: String?, depth: Int, v: ScreenView, feats: Set<String>, bareFinals: Boolean, finals: Boolean,
         recent: (Selector, Long) -> Boolean, expected: Collection<String>, out: MutableList<Cand>,
     ) {
         for (s in states) {
             val app = s.conds.app ?: parentApp
             if (s.isProgress) continue
             if (s.final != null && !finals && !s.anytime) continue
+            if (s.isBareFinal && !bareFinals) continue
             if (s.path in weak && expected.none { Machine.within(s.path, it) }) continue
             if (!hardMatch(s, app, v, recent)) continue
             val sc = score(s, feats)
             // 아직 후보뿐인 sig(녹화 직후 등)는 예상 상태(와 그 조상)를 막지 않는다: 첫 화면의 추천 목록은 다음엔 다르다.
             // 자기 seen 조건이 맞은 상태도 (내용으로 나눈 자식: 게임 이름 글자가 맞으면 그 화면)
-            val lenient = s.sig?.required.isNullOrEmpty() && (expected.any { Machine.within(it, s.path) } || s.conds.seen.isNotEmpty())
+            // 조건 없는 끝 상태는 화면 비교(점수)가 유일한 증거라 봐주지 않는다
+            val lenient = !s.isBareFinal && s.sig?.required.isNullOrEmpty() && (expected.any { Machine.within(it, s.path) } || s.conds.seen.isNotEmpty())
             if (sc < threshold(s) && !lenient) continue
             out += Cand(s, depth, sc)
-            visit(s.children, app, depth + 1, v, feats, finals, recent, expected, out)
+            visit(s.children, app, depth + 1, v, feats, bareFinals, finals, recent, expected, out)
         }
     }
 
@@ -158,7 +163,7 @@ class Recognizer(val m: Machine, private val salt: String = m.id) {
     /** 특징 점수 (명세 3.8): 있는 특징의 무게 합 ÷ 전체 무게 합. sig가 없거나 무게 합이 0이면 1 */
     fun score(s: MState, feats: Set<String>): Float {
         val sig = s.sig ?: return 1f
-        val zero = siblingShared[s.path].orEmpty()
+        val zero = if (s.isBareFinal) emptySet() else siblingShared[s.path].orEmpty()
         var all = 0f
         var got = 0f
         for (k in sig.f.keys) {

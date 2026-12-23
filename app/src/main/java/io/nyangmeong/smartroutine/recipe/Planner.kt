@@ -51,6 +51,12 @@ class Planner(val m: Machine) {
             return if ((ms.id to current) in failedAt) Next.NoPath(goal) else Next.Run(listOf(ms), milestone = true)
         }
         search(current, goal, exclude, failedAt)?.let { return Next.Run(it, milestone = false) }
+        // 이정표의 출발 상태가 들어오는 전이 없는 자식(가끔 뜨는 안내·팝업)이면 부모까지는 간다.
+        // 부모에서 그 자식이 보이면 인식되고, 안 보이면 실행기가 넘겨 찾기·건너뛰기를 한다
+        if (ms != null) {
+            val parents = ms.from.flatMap { ancestors(it) }.filter { !Machine.within(current, it) }.toSet()
+            if (parents.isNotEmpty()) search(current, parents, exclude, failedAt)?.let { return Next.Run(it, milestone = false) }
+        }
         // 도착을 모르는 전이(to 없음·빈 목록)는 길의 마지막으로만: 갈 길이 없을 때 지금 상태에서 시도
         out(current, exclude, failedAt).filter { it.to.isNullOrEmpty() }
             .minWithOrNull(compareBy<Transition>({ if (effect(it) == Effect.UNKNOWN) 1 else 0 }, { branchNeeded(it) }, { order.getValue(it.id) }))
@@ -70,6 +76,12 @@ class Planner(val m: Machine) {
             Machine.ANY -> false
             else -> Machine.within(state, f) && !covered(state, f)
         }
+    }
+
+    /** 위 상태들 (자신·@start·@any 빼고), 가까운 것부터 */
+    private fun ancestors(path: String): List<String> {
+        if (path == Machine.START || path == Machine.ANY) return emptyList()
+        return generateSequence(path.substringBeforeLast('/', "").ifEmpty { null }) { it.substringBeforeLast('/', "").ifEmpty { null } }.toList()
     }
 
     /** [state]에서 [base] 사이(base는 빼고)에 팝업 상태가 있는지 */

@@ -18,6 +18,7 @@ import android.view.View
 import android.view.WindowManager
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import io.nyangmeong.smartroutine.SrLog
 
@@ -283,21 +284,34 @@ class RunOverlay(private val service: AccessibilityService) {
                 }
                 elevation = dp(6).toFloat()
             }
+            // 질문은 4줄까지 (화면 이름이 아주 길어도 카드가 화면을 넘어 버튼을 못 누르는 일이 없게)
             root.addView(TextView(ctx).apply {
                 text = question
                 setTextColor(Color.WHITE)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
                 setPadding(0, 0, 0, dp(6))
+                maxLines = 4
+                ellipsize = android.text.TextUtils.TruncateAt.END
             })
+            // 항목은 스크롤 목록, 높이는 화면의 45%까지
+            val list = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
+            val maxListH = (service.resources.displayMetrics.heightPixels * 0.45f).toInt()
+            val scroll = object : ScrollView(ctx) {
+                override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) =
+                    super.onMeasure(widthMeasureSpec, View.MeasureSpec.makeMeasureSpec(maxListH, View.MeasureSpec.AT_MOST))
+            }.apply { addView(list) }
+            root.addView(scroll)
             fun row(label: String, dim: Boolean, onClick: () -> Unit) = TextView(ctx).apply {
                 text = label
                 setTextColor(if (dim) Color.LTGRAY else Color.WHITE)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
                 setPadding(dp(8), dp(10), dp(8), dp(10))
                 maxLines = 2
+                ellipsize = android.text.TextUtils.TruncateAt.END
                 setOnClickListener { onClick() }
             }
-            options.forEach { o -> root.addView(row("· $o", false) { pick(o) }) }
+            options.forEach { o -> list.addView(row("· $o", false) { pick(o) }) }
+            // '안 누름'은 목록 밖 맨 아래에 늘 보이게 (카드를 닫는 길)
             root.addView(row(noneLabel, true) { pick(null) })
             val lp = WindowManager.LayoutParams(
                 (service.resources.displayMetrics.widthPixels * 0.9f).toInt(),

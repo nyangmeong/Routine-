@@ -59,9 +59,9 @@ data class ScreenPrint(
     /** 사람이 읽는 이름. 로그와 AI 프롬프트에 쓴다. 예: "스토어 [혜택·갤럭시 스토어]", "프로모션 상세정보: 위클리 출석체크" */
     val name: String
         get() = buildString {
-            append(title?.takeIf { it.isNotBlank() } ?: activity?.substringAfterLast('.')?.removeSuffix("Activity") ?: pkg ?: "?")
+            append((title?.takeIf { it.isNotBlank() } ?: activity?.substringAfterLast('.')?.removeSuffix("Activity") ?: pkg ?: "?").take(40))
             heading?.takeIf { it != title }?.let { append(": ").append(it.take(30)) }
-            if (selected.isNotEmpty()) append(" [").append(selected.joinToString("·")).append(']')
+            if (selected.isNotEmpty()) append(" [").append(selected.joinToString("·") { it.take(20) }).append(']')
         }
 
     /**
@@ -87,6 +87,7 @@ data class ScreenPrint(
         const val SAME = 0.55f
 
         private const val MAX_TEXT = 20
+        private const val MAX_TAB = 30
         private const val HEADING_TOP_RATIO = 0.13f
 
         /**
@@ -102,7 +103,10 @@ data class ScreenPrint(
             val els = snap.elements
             val screenBottom = els.maxOfOrNull { it.bounds.bottom }?.takeIf { it > 0 } ?: 1
             // 바뀌는 부분(배지 문구, 숫자)은 빼고 (ScreenHint.normTab)
-            val selected = els.filter { it.selected && isTabSelection(it.className) }.map { ScreenHint.normTab(label(it)) }.filter { it.isNotEmpty() }.distinct().sorted().take(4)
+            // 탭 글자는 짧다. 긴 글자의 선택 표시는 흐르는 글자(marquee)용이다: Chrome 주소창이 URL 전체로 잡혀
+            // 주소 끝만 바뀌어도 다른 화면이 되고 녹화 카드가 화면보다 커졌다 (2026-12-24)
+            val selected = els.filter { it.selected && isTabSelection(it.className) }.map { ScreenHint.normTab(label(it)) }
+                .filter { it.isNotEmpty() && it.length <= MAX_TAB }.distinct().sorted().take(4)
             val ids = els.mapNotNull { e -> e.resourceId.takeIf { it.isNotEmpty() && Selector.isStableId(it) }?.substringAfter(":id/") }.toSet()
             // 숫자가 든 글자(날짜, 개수, 시각, 가격)는 매번 바뀌므로 뺀다
             val texts = els.map(::label).filter { it.isNotEmpty() && it.length <= MAX_TEXT && it.none(Char::isDigit) }.toSet()

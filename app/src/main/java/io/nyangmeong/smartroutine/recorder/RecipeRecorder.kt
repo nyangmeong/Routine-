@@ -19,6 +19,7 @@ import io.nyangmeong.smartroutine.runner.RecipeRunner
 import io.nyangmeong.smartroutine.screen.ScreenPrint
 import io.nyangmeong.smartroutine.screen.ScreenReader
 import io.nyangmeong.smartroutine.screen.ScreenSnapshot
+import io.nyangmeong.smartroutine.screen.UiElement
 import io.nyangmeong.smartroutine.service.RoutineAccessibilityService
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -311,7 +312,9 @@ class RecipeRecorder(private val service: RoutineAccessibilityService) {
         synchronized(lock) {
             lastRecordAt = System.currentTimeMillis()
             val cur = steps.getOrNull(inputAt) as? Rec.Input
-            if (cur != null && inputField == field && inputAt == steps.lastIndex) {
+            // 같은 칸, 또는 바로 앞이 빈 글자(칸을 비운 순간: 칸이 커지며 자리가 바뀌어 다른 칸으로 잡힘)면 고쳐 쓴다
+            if (cur != null && inputAt == steps.lastIndex && (inputField == field || cur.text.isEmpty())) {
+                inputField = field
                 steps[inputAt] = cur.copy(text = text)
                 return
             }
@@ -506,8 +509,12 @@ class RecipeRecorder(private val service: RoutineAccessibilityService) {
         if (!popupUnrecorded && System.currentTimeMillis() - lastRecordAt < quiet) return
         val before = ScreenPrint.of(prev)
         val after = ScreenPrint.of(snap)
+        // 글자를 치던 칸의 입력이 끝남(포커스가 풀림): 완료 키나 자동완성 제안어를 누른 것.
+        // Chrome 제안어는 클릭 신호가 없고 화면 구조(액티비티)도 그대로라 그냥 넘어갔다 (2026-12-24)
+        val typing = (steps.lastOrNull() as? Rec.Input)?.takeIf { !it.enter }
+        val inputEnded = typing != null && prev.elements.any { it.editable && it.focused } && snap.elements.none { it.editable && it.focused }
         // 구조(액티비티·제목·탭·팝업)가 바뀐 것만. 내용만 바뀐 것은 스크롤·로딩일 수 있다
-        val changed = prev.popup != snap.popup || !before.hint().sameScreen(after.hint())
+        val changed = inputEnded || prev.popup != snap.popup || !before.hint().sameScreen(after.hint())
         if (!changed) {
             askContentChange(prev, snap)
             return
@@ -515,7 +522,9 @@ class RecipeRecorder(private val service: RoutineAccessibilityService) {
         // 바로 앞 화면 말고 그 전에 본 화면으로 돌아왔거나 팝업이 닫혔으면 뒤로가기였을 수 있다
         val backLike = popupClosed || visitedScreens.toList().dropLast(1).any { it.sameScreen(after.hint()) }
         // 팝업이 닫혔으면 팝업에 있던 항목 전부(닫힌 뒤 화면에 같은 글자가 있어도: 재생목록의 '셔플' 버튼 등)
-        val buttons = shownPopup?.let { popupButtons(it) }?.takeIf { it.isNotEmpty() } ?: vanishedButtons(prev, snap)
+        // 입력이 끝났으면 제자리에서 사라진 버튼(제안어 목록). 고른 제안어 글자는 결과 화면에도 나오므로 글자로는 못 거른다
+        val buttons = shownPopup?.let { popupButtons(it) }?.takeIf { it.isNotEmpty() }
+            ?: if (inputEnded) goneButtons(prev, snap) else vanishedButtons(prev, snap)
         // 넘겨서 바뀌었을 수 있으면 그 방향을 맨 앞에. 글자를 넣은 뒤면 완료·검색 키
         val swiped = recentSwipe()
         val lastInput = steps.lastOrNull() as? Rec.Input
@@ -524,14 +533,15 @@ class RecipeRecorder(private val service: RoutineAccessibilityService) {
             (if (lastInput != null && !lastInput.enter) listOf(ENTER_CHOICE) else emptyList()) +
             (if (backLike) listOf(BACK_CHOICE) else emptyList()) + buttons +
             SWIPE_CHOICES.keys.filter { it != swipeFirst }
-        SrLog.i(TAG, "누르기 기록 없이 화면이 바뀜: ${before.name} → ${after.name}, 후보 $items")
+        SrLog.i(TAG, "누르기 기록 없이 ${if (inputEnded) "입력이 끝남" else "화면이 바뀜"}: ${before.name} → ${after.name}, 후보 $items")
         // 넘기기 항목만 있으면(누를 것도 뒤로도 아님) 넘긴 것을 봤을 때만 묻는다 (저절로 바뀌는 화면까지 묻지 않게)
         if (buttons.isEmpty() && !backLike && swiped == null && (lastInput == null || lastInput.enter)) return
         val at = steps.size
         // 팝업 안에서 누른 것이면 팝업이 출발 화면
         val screen = recScreen(shownPopup ?: prev)
         asking = true
-        val q = "방금 무엇을 눌렀나요?\n(이 앱은 누른 것을 알려 주지 않아요: ${before.name} → ${after.name})"
+        val q = if (inputEnded) "글자를 친 뒤 무엇을 눌렀나요?\n(완료·검색 키, 또는 아래 제안어)"
+            else "방금 무엇을 눌렀나요?\n(이 앱은 누른 것을 알려 주지 않아요: ${before.name} → ${after.name})"
         service.overlay.ask(q, items, "아무것도 안 누름 (저절로 바뀜)") { picked ->
             synchronized(lock) {
                 asking = false
@@ -603,7 +613,7 @@ class RecipeRecorder(private val service: RoutineAccessibilityService) {
         val at = steps.size
         val screen = recScreen(prev)
         asking = true
-        service.overlay.ask("방금 무엇을 눌렀나요?\n(이 앱은 누른 것을 알려 주지 않아요: '$old' → '$new')", listOfNotNull(swipeChoice) + choices.keys, "아무것도 안 누름 (저절로 바뀜)") { picked ->
+        service.overlay.ask("방금 무엇을 눌렀나요?\n(이 앱은 누른 것을 알려 주지 않아요: '${old?.take(30)}' → '${new?.take(30)}')", listOfNotNull(swipeChoice) + choices.keys, "아무것도 안 누름 (저절로 바뀜)") { picked ->
             synchronized(lock) {
                 asking = false
                 if (picked != null && picked == swipeChoice) {
@@ -634,10 +644,16 @@ class RecipeRecorder(private val service: RoutineAccessibilityService) {
         return activeButtons(before, now)
     }
 
+    /** 바뀌기 전 화면의 이름 있는 버튼 중 같은 자리에 같은 이름으로 남지 않은 것 (입력칸 빼고). 자동완성 제안어 */
+    private fun goneButtons(before: ScreenSnapshot, after: ScreenSnapshot): List<String> {
+        val stay = after.elements.map { it.text.trim().ifEmpty { it.desc.trim() } to it.bounds }.toSet()
+        return activeButtons(before, emptySet()) { e, name -> !e.editable && (name to e.bounds) !in stay }
+    }
+
     /** 팝업(활성 창)의 이름 있는 버튼들, 위쪽부터 8개까지 */
     private fun popupButtons(snap: ScreenSnapshot): List<String> = activeButtons(snap, emptySet())
 
-    private fun activeButtons(before: ScreenSnapshot, exclude: Set<String>): List<String> {
+    private fun activeButtons(before: ScreenSnapshot, exclude: Set<String>, keep: (UiElement, String) -> Boolean = { _, _ -> true }): List<String> {
         val win = before.elements.firstOrNull()?.node?.windowId ?: return emptyList()
         val els = before.elements.filter { it.node.windowId == win }
         return els.filter { it.clickable }.mapNotNull { e ->
@@ -645,7 +661,7 @@ class RecipeRecorder(private val service: RoutineAccessibilityService) {
                 els.firstOrNull { o -> o !== e && e.bounds.contains(o.bounds) && (o.text.isNotBlank() || o.desc.isNotBlank()) }
                     ?.let { o -> o.text.trim().ifEmpty { o.desc.trim() } }.orEmpty()
             }
-            name.takeIf { it.isNotEmpty() && it !in exclude }?.let { e.bounds.top to it }
+            name.takeIf { it.isNotEmpty() && it !in exclude && keep(e, it) }?.let { e.bounds.top to it }
         }.sortedBy { it.first }.map { it.second }.distinct().take(8)
     }
 

@@ -26,6 +26,12 @@ class ScreenPrintTest {
         assertTrue(a.sameScreen(b))
     }
 
+    @Test fun `화면 이름은 길어지지 않는다 (Chrome 창 제목·주소가 카드를 화면 밖으로 밀던 문제)`() {
+        val url = "google.com/search?q=" + "x".repeat(800)
+        val p = print(pkg = "com.android.chrome", activity = null, title = "Chrome: 오픈소스 라이선스 인기 - Google 검색 " + url, selected = listOf(url, "전체"))
+        assertTrue(p.name, p.name.length <= 40 + 4 + 20 + 1 + 20)
+    }
+
     @Test fun `아이콘 버튼의 선택은 탭이 아니다 (YouTube 자막 토글)`() {
         assertFalse(ScreenPrint.isTabSelection("android.widget.ImageView"))
         assertFalse(ScreenPrint.isTabSelection("android.widget.ImageButton"))

@@ -80,7 +80,7 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * v3(상태 머신) 레시피 편집 (명세 11장). v2 레시피는 [RecipeActivity].
+ * 레시피(상태 머신) 편집 (명세 11장).
  * - 경로: 지금 고를 길을 한 줄씩, 그 앞 상태의 갈래와 함께. 효과 칩을 누르면 바뀜, 줄을 누르면 전이 고치기. 안 쓰는 갈래 [정리]
  * - 그림: 상자(상태)·화살표 이름(전이)을 누르면 고치기
  * - 상태: 상태 나무. 누르면 조건·화면 특징(필수·보조·후보), [조건으로], [특징 다시 배우기], 이름 바꾸기
@@ -132,7 +132,7 @@ class MachineActivity : ComponentActivity() {
 
     private fun load(): Boolean {
         val src = RecipeRepository.source(this, id)
-        val mm = src?.let { runCatching { RecipeRepository.parseAny(it.json, id).machine }.onFailure { e -> SrLog.e(TAG, "읽기 실패: $id", e) }.getOrNull() }
+        val mm = src?.let { runCatching { RecipeRepository.parse(it.json, id) }.onFailure { e -> SrLog.e(TAG, "읽기 실패: $id", e) }.getOrNull() }
             ?: return false
         m = mm
         fileInfo = src.userFile?.absolutePath?.let { "파일: $it" + if (RecipeRepository.isBuiltIn(this, id)) " (내장 레시피를 덮어씀)" else "" }

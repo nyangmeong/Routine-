@@ -25,8 +25,9 @@ object Learner {
     /**
      * @param relabel 요소를 못 찾아 AI를 부른 이정표. AI가 그 출발 상태에서 한 번 눌러 그 도착 상태로 갔으면 새 전이 대신 그 이정표 글자에 더한다
      */
-    fun learnPath(m: Machine, trace: List<TraceStep>, salt: String, relabel: Transition? = null): Result {
-        if (trace.isEmpty()) return Result(m, emptyList())
+    fun learnPath(m: Machine, trace0: List<TraceStep>, salt: String, relabel: Transition? = null): Result {
+        if (trace0.isEmpty()) return Result(m, emptyList())
+        val trace = splitOverlays(m, trace0, salt)
         val unknowns = mutableListOf<SeenScreen>()
         fun key(s0: SeenScreen): String {
             val s = refine(m, s0)
@@ -115,6 +116,34 @@ object Learner {
             changes += "새 갈래 [${t.id}] '$from' → ${if (a == BACK) "뒤로" else "'$a'"} → '$to'"
         }
         return Result(mm, changes)
+    }
+
+    /** 누르기 전·후가 같은 상태인데 특징이 이보다 적게 겹치면, 누르기 전 화면은 그 상태를 가린 다른 화면 */
+    const val OVERLAY_JACCARD = 0.3f
+
+    /**
+     * 같은 상태로 인식된 두 화면 사이의 누르기인데 화면이 거의 다 바뀌었으면, 누르기 전 화면을 모르는 화면으로 본다.
+     * 갤스 이벤트 광고는 창 팝업이 아니라 앱 화면 안의 뷰라 액티비티만으로 '스토어'로 인식된다. 그대로 두면
+     * AI가 '닫기'를 눌러 '스토어'로 간 길이 고리로 지워져 아무것도 못 배운다 (QA.md AI5).
+     * 이렇게 하면 그 화면이 '스토어'의 자식 상태(`seen` = 누른 글자)가 되고, 거기서 나가는 '닫기' 전이를 배운다
+     */
+    private fun splitOverlays(m: Machine, trace: List<TraceStep>, salt: String): List<TraceStep> {
+        val out = trace.toMutableList()
+        for (i in out.indices) {
+            val st = out[i]
+            if (st.action == BACK || st.action == SCROLL) continue
+            val a = refine(m, st.from).state ?: continue
+            if (refine(m, st.to).state != a) continue
+            val fa = SigFeatures.of(st.from.view, salt).toSet()
+            val fb = SigFeatures.of(st.to.view, salt).toSet()
+            if (ScreenPrint.jaccard(fa, fb) >= OVERLAY_JACCARD) continue
+            val cover = st.from.copy(state = null)
+            out[i] = st.copy(from = cover)
+            // 노드는 앞 행동(넘기기 빼고)의 도착 화면으로 만들므로 그것도 같은 화면으로. 앞 행동이 없으면 첫 출발
+            val j = (i - 1 downTo 0).firstOrNull { out[it].action != SCROLL }
+            if (j != null) out[j] = out[j].copy(to = cover) else out[0] = out[0].copy(from = cover)
+        }
+        return out
     }
 
     /**

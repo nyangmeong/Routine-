@@ -7,7 +7,7 @@ import androidx.core.content.pm.ShortcutManagerCompat
 import androidx.core.graphics.drawable.IconCompat
 import io.nyangmeong.smartroutine.R
 import io.nyangmeong.smartroutine.SrLog
-import io.nyangmeong.smartroutine.recipe.Recipe
+import io.nyangmeong.smartroutine.recipe.Machine
 
 /**
  * 레시피마다 앱 바로가기를 등록한다 (앱 아이콘 길게 누르기 메뉴에 나오는 항목).
@@ -17,7 +17,7 @@ import io.nyangmeong.smartroutine.recipe.Recipe
 object ShortcutPublisher {
     private const val TAG = "Shortcuts"
 
-    fun publish(context: Context, recipes: List<Recipe>) {
+    fun publish(context: Context, recipes: List<Machine>) {
         val max = ShortcutManagerCompat.getMaxShortcutCountPerActivity(context)
         val shortcuts = recipes.take(max).map { r ->
             ShortcutInfoCompat.Builder(context, "run_${r.id}")

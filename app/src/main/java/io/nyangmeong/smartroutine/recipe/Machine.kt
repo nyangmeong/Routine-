@@ -6,7 +6,7 @@ import org.json.JSONObject
 /**
  * 레시피 v3 = 상태 머신 (명세: docs/RECIPE_SPEC.md).
  * 상태 = 화면(트리, 팝업은 자식), 전이 = 출발 상태에서 동작 하나 → 도착 상태.
- * 파일 형식은 [MachineJson], v2에서 바꾸기는 [V2ToV3].
+ * 파일 형식은 [MachineJson].
  */
 data class Machine(
     val id: String,
@@ -153,6 +153,10 @@ sealed class Then {
     data class Wait(val ms: Long) : Then()
     data class WaitAppUpdated(val packageName: String, val timeoutMs: Long) : Then()
     data object Screenshot : Then()
+
+    companion object {
+        const val DEFAULT_UPDATE_TIMEOUT = 180_000L
+    }
 }
 
 enum class Effect(val key: String) {
@@ -261,7 +265,7 @@ object MachineJson {
         val errors = mutableListOf<String>()
         val warns = mutableListOf<String>()
         fun err(s: String) { errors += s }
-        if (!isV3(o)) throw RecipeFormatException("$source: format이 3이 아님")
+        if (!isV3(o)) throw RecipeFormatException("$source: 예전 형식(v2)은 더 이상 읽지 않음. format 3(상태 머신)만 지원")
         val id = o.optString("id").ifBlank { null } ?: throw RecipeFormatException("$source: id 없음")
         val app = o.optString("app").ifBlank { null }
         val states = o.optJSONObject("states")?.let { parseStates(it, null, app, errors, warns) } ?: run { err("states 없음"); emptyList() }
@@ -356,7 +360,7 @@ object MachineJson {
             (0 until arr.length()).mapNotNull { i ->
                 when (val v = arr.get(i)) {
                     is String -> Selector(textAny = listOf(v))
-                    is JSONObject -> runCatching { RecipeParser.selector(v) }.getOrElse { errors += "$where[$i]: ${it.message}"; null }
+                    is JSONObject -> runCatching { Selector.fromJson(v) }.getOrElse { errors += "$where[$i]: ${it.message}"; null }
                     else -> { errors += "$where[$i]: 글자나 찾기 조건이어야 함"; null }
                 }
             }
@@ -372,7 +376,7 @@ object MachineJson {
             when (val k = acts[0]) {
                 "tap" -> Action.Tap(when (val v = o.get(k)) {
                     is String -> Selector(textAny = listOf(v))
-                    is JSONObject -> RecipeParser.selector(v)
+                    is JSONObject -> Selector.fromJson(v)
                     else -> throw RecipeFormatException("tap은 글자나 찾기 조건")
                 })
                 "launch" -> when (val v = o.get(k)) {
@@ -406,7 +410,7 @@ object MachineJson {
                 when {
                     t == null -> { errors += "$where.then[$i]: 객체가 아님"; null }
                     t.has("wait") -> Then.Wait(t.getLong("wait"))
-                    t.has("waitAppUpdated") -> Then.WaitAppUpdated(t.getString("waitAppUpdated"), t.optLong("timeoutMs", RecipeParser.DEFAULT_UPDATE_TIMEOUT))
+                    t.has("waitAppUpdated") -> Then.WaitAppUpdated(t.getString("waitAppUpdated"), t.optLong("timeoutMs", Then.DEFAULT_UPDATE_TIMEOUT))
                     t.optBoolean("screenshot", false) -> Then.Screenshot
                     else -> { errors += "$where.then[$i]: wait·waitAppUpdated·screenshot 중 하나"; null }
                 }
@@ -514,7 +518,7 @@ object MachineJson {
         put("transitions", JSONArray().apply { m.transitions.forEach { put(transitionJson(it)) } })
     }
 
-    fun write(m: Machine): String = RecipeJson.format(toJson(m)) + "\n"
+    fun write(m: Machine): String = JsonFormat.format(toJson(m)) + "\n"
 
     private fun notifyJson(n: NotifyTexts): JSONObject? {
         if (n.success == null && n.fail == null && n.stopped == null) return null
@@ -574,7 +578,7 @@ object MachineJson {
             t.then.forEach { x ->
                 put(when (x) {
                     is Then.Wait -> JSONObject().put("wait", x.ms)
-                    is Then.WaitAppUpdated -> JSONObject().put("waitAppUpdated", x.packageName).apply { if (x.timeoutMs != RecipeParser.DEFAULT_UPDATE_TIMEOUT) put("timeoutMs", x.timeoutMs) }
+                    is Then.WaitAppUpdated -> JSONObject().put("waitAppUpdated", x.packageName).apply { if (x.timeoutMs != Then.DEFAULT_UPDATE_TIMEOUT) put("timeoutMs", x.timeoutMs) }
                     Then.Screenshot -> JSONObject().put("screenshot", true)
                 })
             }

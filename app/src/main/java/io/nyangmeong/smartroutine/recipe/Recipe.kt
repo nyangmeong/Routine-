@@ -1,36 +1,11 @@
 package io.nyangmeong.smartroutine.recipe
 
 import org.json.JSONArray
-import org.json.JSONException
 import org.json.JSONObject
-
-/**
- * 레시피 = "목표" + "단계 목록". 파일 형식은 [RecipeJson].
- *
- * 단계는 좌표가 아니라 [Selector](텍스트/설명/id)로 화면 요소를 찾는다.
- * 그래서 해상도나 버튼 위치가 바뀌어도 같은 레시피가 동작한다.
- *
- * [goal]은 단계가 막혔을 때 AI 복구(단계 복구·목표 복구)에게 주는 목표 문장이다.
- */
-data class Recipe(
-    val id: String,
-    val name: String,
-    val goal: String,
-    val steps: List<Step>,
-    /** 이 레시피만의 결과 알림 문구. 없는 항목은 앱 설정값을 쓴다 (AppSettings 참고) */
-    val notify: NotifyTexts = NotifyTexts(),
-    /** 이 레시피의 AI 복구 방식. null이면 앱 설정값 (AiSettings.mode) */
-    val ai: AiMode? = null,
-    /** v3(상태 머신) 파일이면 그 내용. 이때 [steps]는 비어 있고 실행은 상태 머신으로 ([RecipeRepository.parseAny]) */
-    val machine: Machine? = null,
-)
 
 /** AI 복구 방식. [key]는 레시피 JSON과 설정에 저장하는 값 */
 enum class AiMode(val key: String, val label: String) {
-    /**
-     * 단계 복구: 글자 있는 화면은 로컬 먼저, 없으면(게임) 클라우드 먼저.
-     * 목표 복구: 클라우드 먼저(여러 번 묻고 판단이 어려워서), 키가 없거나 오류면 로컬. 어느 쪽이든 안 되면 다른 쪽
-     */
+    /** 클라우드 먼저(여러 번 묻고 판단이 어려워서), 키가 없거나 오류면 로컬 */
     AUTO("auto", "자동"),
     LOCAL("local", "로컬만"),
     CLOUD("cloud", "클라우드만"),
@@ -184,6 +159,25 @@ data class Selector(
                 .maxByOrNull { it.length } ?: return null
             return Selector(textContains = listOf(part))
         }
+
+        /** 레시피 JSON의 찾기 조건. 조건이 하나도 없으면 [RecipeFormatException] */
+        fun fromJson(o: JSONObject): Selector {
+            fun JSONArray.strings() = (0 until length()).map { getString(it) }
+            val s = Selector(
+                textAny = o.optJSONArray("textAny")?.strings() ?: emptyList(),
+                textContains = when (val tc = o.opt("textContains")) {
+                    is JSONArray -> tc.strings()
+                    is String -> listOf(tc).filter { it.isNotBlank() }
+                    null -> emptyList()
+                    else -> throw RecipeFormatException("textContains는 문자열이나 문자열 배열이어야 함")
+                },
+                resourceId = o.optString("resourceId").ifBlank { null },
+                className = o.optString("className").ifBlank { null },
+                index = o.optInt("index", 0),
+            )
+            if (s.isEmpty()) throw RecipeFormatException("target에 조건이 하나도 없음")
+            return s
+        }
     }
 
     override fun toString(): String = buildList {
@@ -195,200 +189,5 @@ data class Selector(
     }.joinToString(", ", "{", "}")
 }
 
-sealed class Step {
-    /** 사람이 읽을 수 있는 단계 설명 (로그, 실행 기록, AI 프롬프트의 레시피 흐름) */
-    abstract val label: String
-
-    /**
-     * 앱 실행 후 그 앱이 화면 앞에 올 때까지 대기.
-     * [fresh]=true(기본)면 남아 있던 화면을 지우고 첫 화면부터 연다. 이전에 보던 화면으로 복귀하면 레시피가 엉뚱한 곳에서 시작한다.
-     */
-    data class Launch(val packageName: String, val timeoutMs: Long, val fresh: Boolean = true) : Step() {
-        override val label get() = "앱 실행: $packageName" + if (fresh) "" else " (이어서)"
-    }
-
-    /**
-     * 링크를 앱으로 연다 (예: YouTube 재생목록 https://www.youtube.com/playlist?list=…).
-     * 이름 없는 카드처럼 눌러서 찾기 어려운 화면을 바로 열 때 쓴다. [packageName]을 주면 그 앱으로만 연다.
-     */
-    data class Open(val url: String, val packageName: String?, val timeoutMs: Long) : Step() {
-        override val label get() = "링크 열기: $url" + (packageName?.let { " ($it)" } ?: "")
-    }
-
-    /**
-     * 요소를 찾아서 누른다.
-     * - optional=true: 시간 안에 못 찾으면 실패가 아니라 건너뜀 (월요일 동의 팝업처럼 가끔만 나오는 것)
-     * - scroll=true: 안 보이면 화면을 아래로 넘기면서 찾음
-     */
-    data class Tap(
-        val target: Selector,
-        val optional: Boolean,
-        val scroll: Boolean,
-        val timeoutMs: Long,
-        val settleMs: Long,
-        /** 이 단계를 누르는 화면 (녹화 때 적고, 성공한 실행이 실제로 본 화면으로 고친다. 상태 머신은 이것으로 그린다) */
-        val screen: ScreenHint? = null,
-    ) : Step() {
-        override val label get() = (if (optional) "[선택] " else "") + "누르기: $target"
-    }
-
-    /**
-     * 요소가 화면에 보이는지 확인. 시간 안에 안 보이면 실패 (최종 성공 확인용).
-     * [recentMs] > 0이면 지금 화면에 없어도 최근 그 시간 안에 화면/이벤트로 본 글자면 통과
-     * (누르면 2~3초 뜨고 사라지는 "출석 체크가 완료되었습니다" 팝업 같은 것).
-     */
-    data class Verify(
-        val target: Selector,
-        val timeoutMs: Long,
-        val recentMs: Long = 0,
-        /** 확인하는 화면 = 앞 누르기가 도착한 화면 (상태 머신이 마지막 누르기의 도착점을 안다). 성공한 실행이 적는다 */
-        val screen: ScreenHint? = null,
-    ) : Step() {
-        override val label get() = "확인: $target"
-    }
-
-    data class Wait(val ms: Long) : Step() {
-        override val label get() = "대기: ${ms}ms"
-    }
-
-    data class Scroll(val forward: Boolean) : Step() {
-        override val label get() = "스크롤: " + if (forward) "아래" else "위"
-    }
-
-    /**
-     * 조건 블록: [target]이 [timeoutMs] 안에 보이면 안쪽 [steps]를 차례로 실행하고, 안 보이면 통째로 건너뛴다.
-     * 가끔만 나오는 화면(앱 업데이트 안내, 월요일 이벤트 참여/동의)을 처리할 때 쓴다.
-     */
-    data class IfSeen(
-        val target: Selector,
-        val timeoutMs: Long,
-        val scroll: Boolean,
-        val steps: List<Step>,
-    ) : Step() {
-        override val label get() = "조건: $target 보이면 ${steps.size}단계 실행"
-    }
-
-    /** [packageName] 앱의 업데이트 설치가 끝날 때까지 대기 (레시피 시작 이후 설치 시각이 바뀌면 완료로 본다) */
-    data class WaitAppUpdated(val packageName: String, val timeoutMs: Long) : Step() {
-        override val label get() = "업데이트 완료 대기: $packageName"
-    }
-
-    object Back : Step() {
-        override val label get() = "뒤로가기"
-    }
-
-    object Home : Step() {
-        override val label get() = "홈으로"
-    }
-
-    object Screenshot : Step() {
-        override val label get() = "스크린샷"
-    }
-}
-
-/** 레시피 JSON 파서. 형식이 틀리면 어느 부분이 틀렸는지 담아 [RecipeFormatException]을 던진다. */
-object RecipeParser {
-    // 기본값 (RecipeJson이 저장할 때 이 값과 같으면 뺀다)
-    const val DEFAULT_LAUNCH_TIMEOUT = 10_000L
-    const val DEFAULT_FIND_TIMEOUT = 8_000L
-    const val DEFAULT_OPTIONAL_TIMEOUT = 3_000L
-    const val DEFAULT_SETTLE = 1_000L
-    const val DEFAULT_UPDATE_TIMEOUT = 180_000L
-
-    fun parse(json: String, source: String): Recipe {
-        try {
-            val raw = JSONObject(json)
-            if (MachineJson.isV3(raw)) throw RecipeFormatException("$source: v3(상태 머신) 형식은 아직 실행할 수 없음")
-            val o = RecipeJson.expand(raw)
-            val id = o.getString("id")
-            val steps = o.getJSONArray("steps")
-            return Recipe(
-                id = id,
-                name = o.optString("name", id),
-                goal = o.optString("goal", ""),
-                steps = parseSteps(steps, "$source: steps"),
-                notify = o.optJSONObject("notify")?.let { n ->
-                    NotifyTexts(
-                        success = n.optString("success").ifBlank { null },
-                        fail = n.optString("fail").ifBlank { null },
-                        stopped = n.optString("stopped").ifBlank { null },
-                    )
-                } ?: NotifyTexts(),
-                ai = o.optString("ai").ifBlank { null }?.let { AiMode.of(it) ?: throw RecipeFormatException("$source: ai는 auto/local/cloud/off 중 하나") },
-            )
-        } catch (e: RecipeFormatException) {
-            throw e
-        } catch (e: JSONException) {
-            throw RecipeFormatException("$source: JSON 형식 오류: ${e.message}", e)
-        }
-    }
-
-    private fun parseSteps(arr: JSONArray, where: String): List<Step> = (0 until arr.length()).map { i ->
-        try {
-            parseStep(arr.getJSONObject(i), "$where[$i]")
-        } catch (e: RecipeFormatException) {
-            throw e
-        } catch (e: Exception) {
-            throw RecipeFormatException("$where[$i] 형식 오류: ${e.message}", e)
-        }
-    }
-
-    private fun parseStep(o: JSONObject, where: String): Step = when (val action = o.getString("action")) {
-        "launch" -> Step.Launch(o.getString("package"), o.optLong("timeoutMs", DEFAULT_LAUNCH_TIMEOUT), o.optBoolean("fresh", true))
-        "open" -> Step.Open(o.getString("url"), o.optString("package").ifBlank { null }, o.optLong("timeoutMs", DEFAULT_LAUNCH_TIMEOUT))
-        "tap" -> {
-            val optional = o.optBoolean("optional", false)
-            Step.Tap(
-                target = parseSelector(o.getJSONObject("target")),
-                optional = optional,
-                scroll = o.optBoolean("scroll", false),
-                timeoutMs = o.optLong("timeoutMs", if (optional) DEFAULT_OPTIONAL_TIMEOUT else DEFAULT_FIND_TIMEOUT),
-                settleMs = o.optLong("settleMs", DEFAULT_SETTLE),
-                screen = o.optJSONObject("screen")?.let(ScreenHint::fromJson),
-            )
-        }
-        "verify" -> Step.Verify(
-            parseSelector(o.getJSONObject("target")),
-            o.optLong("timeoutMs", DEFAULT_FIND_TIMEOUT),
-            o.optLong("recentMs", 0),
-            o.optJSONObject("screen")?.let(ScreenHint::fromJson),
-        )
-        "wait" -> Step.Wait(o.getLong("ms"))
-        "scroll" -> Step.Scroll(o.optString("direction", "down") != "up")
-        "ifSeen" -> Step.IfSeen(
-            target = parseSelector(o.getJSONObject("target")),
-            timeoutMs = o.optLong("timeoutMs", DEFAULT_OPTIONAL_TIMEOUT),
-            scroll = o.optBoolean("scroll", false),
-            steps = parseSteps(o.getJSONArray("steps"), "$where.steps"),
-        )
-        "waitAppUpdated" -> Step.WaitAppUpdated(o.getString("package"), o.optLong("timeoutMs", DEFAULT_UPDATE_TIMEOUT))
-        "back" -> Step.Back
-        "home" -> Step.Home
-        "screenshot" -> Step.Screenshot
-        else -> throw RecipeFormatException("알 수 없는 action '$action'")
-    }
-
-    /** 찾기 조건 하나 (v3 [MachineJson]도 씀) */
-    fun selector(o: JSONObject): Selector = parseSelector(o)
-
-    private fun parseSelector(o: JSONObject): Selector {
-        val s = Selector(
-            textAny = o.optJSONArray("textAny")?.toStringList() ?: emptyList(),
-            textContains = when (val tc = o.opt("textContains")) {
-                is JSONArray -> tc.toStringList()
-                is String -> listOf(tc).filter { it.isNotBlank() }
-                null -> emptyList()
-                else -> throw RecipeFormatException("textContains는 문자열이나 문자열 배열이어야 함")
-            },
-            resourceId = o.optString("resourceId").ifBlank { null },
-            className = o.optString("className").ifBlank { null },
-            index = o.optInt("index", 0),
-        )
-        if (s.isEmpty()) throw RecipeFormatException("target에 조건이 하나도 없음")
-        return s
-    }
-
-    private fun JSONArray.toStringList() = (0 until length()).map { getString(it) }
-}
-
+/** 레시피 파일 오류. 어느 부분이 틀렸는지 담는다 */
 class RecipeFormatException(message: String, cause: Throwable? = null) : Exception(message, cause)

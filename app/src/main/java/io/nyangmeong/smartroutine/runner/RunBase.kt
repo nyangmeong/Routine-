@@ -3,9 +3,7 @@ package io.nyangmeong.smartroutine.runner
 import android.graphics.Bitmap
 import io.nyangmeong.smartroutine.SrLog
 import io.nyangmeong.smartroutine.recipe.NotifyTexts
-import io.nyangmeong.smartroutine.recipe.ScreenHint
 import io.nyangmeong.smartroutine.recipe.Selector
-import io.nyangmeong.smartroutine.screen.ScreenPrint
 import io.nyangmeong.smartroutine.screen.ScreenReader
 import io.nyangmeong.smartroutine.screen.ScreenSnapshot
 import io.nyangmeong.smartroutine.screen.ScreenTracker
@@ -30,7 +28,7 @@ internal class Interrupted(message: String) : StepFailed(message)
 /**
  * 한 번의 실행에 공통인 것: 실행 기록, 결과 저장·알림, 일시정지, 사용자가 다른 앱으로 감, 앱이 앞에 오기를 기다림,
  * 요소 찾기(스크롤 포함), 화면 이력·맴돎, 최근 본 글자.
- * 단계 실행(v2)은 [RecipeRunner]의 Execution, 상태 머신 실행(v3)은 [MachineExecution].
+ * 실행 자체는 [MachineExecution].
  */
 internal abstract class RunBase(
     val service: RoutineAccessibilityService,
@@ -165,15 +163,16 @@ internal abstract class RunBase(
      * 요소가 나타날 때까지 [timeoutMs] 동안 반복해서 찾는다.
      * scroll=true면 못 찾을 때마다 아래로 넘긴다. 넘겨도 화면이 그대로면 끝에 닿은 것으로 보고 멈춘다.
      */
-    /** 마지막 [findWithRetry]가 녹화 때와 다른 화면이라 일찍 그만뒀으면 그 화면 이름 */
-    protected var wrongScreen: String? = null
 
-    protected suspend fun findWithRetry(selector: Selector, timeoutMs: Long, scroll: Boolean, expected: ScreenHint? = null): UiElement? {
-        wrongScreen = null
+    /**
+     * 요소를 기다리는 동안 화면마다 부른다. true면 더 기다리지 않고 null을 돌려준다
+     * (화면이 레시피가 아는 다른 상태로 바뀜, 예: 배운 광고 팝업). [MachineExecution]이 정한다
+     */
+    protected open fun interruptFind(snap: ScreenSnapshot): Boolean = false
+
+    protected suspend fun findWithRetry(selector: Selector, timeoutMs: Long, scroll: Boolean): UiElement? {
         val findStart = System.currentTimeMillis()
         var deadline = findStart + timeoutMs
-        var lastPrint: ScreenPrint? = null
-        var changedAt = findStart
         var scrolls = 0
         var reachedEnd = false
         var triedSwipe = false
@@ -188,19 +187,7 @@ internal abstract class RunBase(
             justScrolled = false
             snap.find(selector)?.let { return it }
 
-            // 녹화 때와 다른 화면(액티비티·제목·선택된 탭이 다름)이 2초 넘게 그대로면 남은 시간을 기다리지 않고 복구로 넘긴다.
-            // 스크롤로 찾는 중에는 끝에 닿을 때까지 기다린다
-            if (expected != null && (!scroll || reachedEnd)) {
-                val p = ScreenPrint.of(snap)
-                val now = System.currentTimeMillis()
-                if (lastPrint?.sameScreen(p) != true) changedAt = now
-                lastPrint = p
-                if (now - findStart >= EARLY_GIVE_UP_MS && now - changedAt >= STABLE_MS && !p.matches(expected)) {
-                    note("녹화 때 화면(${expected.name})이 아니고 그대로임: 지금 ${p.name} → 기다리지 않고 복구로")
-                    wrongScreen = p.name
-                    return null
-                }
-            }
+            if (interruptFind(snap)) return null
 
             if (System.currentTimeMillis() > deadline) {
                 note("못 찾음: $selector (현재 화면 ${snap.foregroundPackage}, 요소 ${snap.elements.size}개)")
@@ -319,9 +306,6 @@ internal abstract class RunBase(
         private const val MAX_SCROLLS = 12
         private const val LEAVE_GRACE_MS = 2_000L
 
-        /** 녹화 때와 다른 화면이면 이만큼 찾아보고, 화면이 [STABLE_MS] 동안 그대로면 복구로 넘긴다 */
-        private const val EARLY_GIVE_UP_MS = 5_000L
-        private const val STABLE_MS = 2_000L
 
         /** 이 패키지가 앞에 와도 "사용자가 다른 앱으로 갔다"로 보지 않는다 (알림창 내리기, 우리 앱 토스트/알림) */
         val IGNORED_FOREGROUND = setOf("com.android.systemui", "io.nyangmeong.smartroutine")

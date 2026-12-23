@@ -93,7 +93,7 @@ import io.nyangmeong.smartroutine.ai.CloudDecider
 import io.nyangmeong.smartroutine.ai.GemmaLocal
 import io.nyangmeong.smartroutine.ai.ModelDownloader
 import io.nyangmeong.smartroutine.entry.ShortcutPublisher
-import io.nyangmeong.smartroutine.recipe.Recipe
+import io.nyangmeong.smartroutine.recipe.Machine
 import io.nyangmeong.smartroutine.recipe.RecipeRepository
 import io.nyangmeong.smartroutine.runner.Notifier
 import io.nyangmeong.smartroutine.runner.RecipeRunner
@@ -116,7 +116,7 @@ class MainActivity : ComponentActivity() {
         val a11yCaps: Int = 0,
         val a11yInSettings: Boolean = false,
         val notifGranted: Boolean = false,
-        val recipes: List<Recipe> = emptyList(),
+        val recipes: List<Machine> = emptyList(),
         val errors: List<String> = emptyList(),
         val hidden: List<String> = emptyList(),
         val last: RunStorage.LastResult? = null,
@@ -186,7 +186,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun runRecipe(r: Recipe) {
+    private fun runRecipe(r: Machine) {
         val service = RoutineAccessibilityService.instance
         when {
             service == null -> toast("먼저 접근성 서비스를 켜 주세요.")
@@ -435,7 +435,7 @@ class MainActivity : ComponentActivity() {
         else if (sel == null && q.isEmpty()) Hint("누르면 편집 · 꾹 눌러 끌면 순서 바꾸기")
 
         // 끄는 동안의 순서 (손을 떼면 저장)
-        val order = remember(shown) { mutableStateListOf<Recipe>().apply { addAll(shown) } }
+        val order = remember(shown) { mutableStateListOf<Machine>().apply { addAll(shown) } }
         ReorderColumn(
             items = order,
             key = { it.id },
@@ -464,7 +464,7 @@ class MainActivity : ComponentActivity() {
                         .clickable {
                             if (wasDragged()) return@clickable
                             if (sel != null) selection = if (picked) sel - r.id else sel + r.id
-                            else startActivity(if (r.machine != null) MachineActivity.intent(this@MainActivity, r.id) else RecipeActivity.intent(this@MainActivity, r.id))
+                            else startActivity(MachineActivity.intent(this@MainActivity, r.id))
                         }
                         .padding(horizontal = 12.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -472,7 +472,7 @@ class MainActivity : ComponentActivity() {
                     if (sel != null) Checkbox(checked = picked, onCheckedChange = { selection = if (it) sel + r.id else sel - r.id })
                     Column(Modifier.weight(1f)) {
                         Text(r.name, style = MaterialTheme.typography.titleMedium)
-                        Text((r.machine?.let { "상태 머신 · 전이 ${it.transitions.size}개" } ?: "${r.steps.size}단계") + " · ${r.id}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text("전이 ${r.transitions.size}개 · ${r.id}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     if (sel == null) FilledTonalIconButton(onClick = { runRecipe(r) }) {
                         Icon(Icons.Filled.PlayArrow, contentDescription = "실행")

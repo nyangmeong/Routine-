@@ -124,4 +124,35 @@ class LearnerTest {
         assertNull(m3.state("Main/홈")!!.sig!!.f["t:b"]) // 1/3 → 버림
         assertNull(m3.state("Main/내 페이지")!!.sig) // 사람이 쓴 상태에는 특징을 만들지 않음
     }
+
+    @Test fun `같은 상태로 인식된 화면을 가린 광고를 AI가 닫으면 가린 화면을 자식 상태로, 닫기를 전이로 배운다 (갤스 광고)`() {
+        val g = MachineJson.parse(Examples.galaxyV3, "g")
+        val store = Examples.STORE
+        val actv = "$store.SamsungAppsMainActivity"
+        fun item(l: String, id: String = "", c: Boolean = true, top: Int = 0) = ScreenView.Item(l, "", id, "TextView", c, top)
+        // 광고만 읽히는 화면 (하단 탭이 트리에서 빠짐)
+        val ad = ScreenView(store, actv, false, null, emptyList(), listOf(
+            item("EXCLUSIVE, 이벤트 배너", "$store:id/webview_window", top = 1553),
+            item("오늘 다시 보지 않기", "$store:id/do_not_show_again_area_text", false, 2126),
+            item("닫기", "$store:id/dismiss_text", false, 2126),
+        ))
+        val main = ScreenView(store, actv, false, null, listOf("게임"), listOf(
+            item("게임", top = 2138), item("앱", top = 2138), item("혜택", top = 2138), item("검색", top = 100), item("인기 게임", top = 600),
+        ))
+        val ben = ScreenView(store, actv, false, null, listOf("혜택"), listOf(item("출석체크", top = 589), item("혜택", top = 2138)))
+        // 둘 다 '스토어'로 인식된 채 AI가 '닫기' → '혜택'
+        val trace = listOf(
+            TraceStep(SeenScreen("스토어", ad, "SamsungAppsMain"), "닫기", SeenScreen("스토어", main, "스토어 [게임]")),
+            TraceStep(SeenScreen("스토어", main, "스토어 [게임]"), "혜택", SeenScreen("스토어/혜택", ben, "스토어 [혜택]")),
+        )
+        val r = Learner.learnPath(g, trace, "g")
+        val kid = r.machine.state("스토어")!!.children.single { it.conds.seen == listOf(Selector(textAny = listOf("닫기"))) }
+        val t = r.machine.transitions.single { it.by == By.AI }
+        assertEquals(listOf(kid.path), t.from)
+        assertEquals(listOf("스토어"), t.to)
+        assertEquals(Action.Tap(Selector(textAny = listOf("닫기"))), t.action)
+        // 다음 실행: 광고 화면은 그 자식으로 인식되고, 보통 스토어 화면은 그대로 '스토어'
+        assertEquals(kid.path, (Recognizer(r.machine, "g").recognize(ad, listOf("스토어")) as Recognizer.Result.Known).state.path)
+        assertEquals("스토어", (Recognizer(r.machine, "g").recognize(main, listOf("스토어")) as Recognizer.Result.Known).state.path)
+    }
 }

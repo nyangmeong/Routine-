@@ -15,7 +15,6 @@ import io.nyangmeong.smartroutine.service.RoutineAccessibilityService
  * 외부 실행 입구 (화면에 아무것도 안 그리는 투명 액티비티).
  *
  *   smartroutine://run/<레시피 id>   레시피 실행
- *   smartroutine://run/<레시피 id>?engine=v3   상태 머신으로 실행 (v2 레시피는 바꿔서, 파일은 그대로. 시험용)
  *   smartroutine://dump?delay=5      N초 뒤 화면 덤프
  *   smartroutine://stop              실행 중인 레시피 중단
  *   smartroutine://pause / resume    일시정지 / 재개
@@ -82,20 +81,6 @@ class RunRecipeActivity : Activity() {
                 val id = uri.pathSegments.firstOrNull()
                 if (id.isNullOrBlank()) {
                     fail("레시피 id 없음", "형식: smartroutine://run/<레시피 id>")
-                    return
-                }
-                if (uri.getQueryParameter("engine") == "v3") {
-                    val conv = RecipeRepository.machine(this, id)
-                    if (conv == null) {
-                        fail("레시피 없음", "'$id' 레시피를 찾지 못했습니다.")
-                        return
-                    }
-                    val m = conv.machine
-                    if (!RecipeRunner.start(service, conv, source = "entry:$referrer")) {
-                        fail("이미 실행 중", "다른 레시피가 실행 중이라 '${m.name}' 요청을 건너뜁니다.")
-                        return
-                    }
-                    Toast.makeText(this, "${m.name} 실행 (상태 머신)", Toast.LENGTH_SHORT).show()
                     return
                 }
                 val recipe = RecipeRepository.find(this, id)

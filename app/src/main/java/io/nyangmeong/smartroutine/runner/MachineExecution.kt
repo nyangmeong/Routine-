@@ -4,7 +4,6 @@ import io.nyangmeong.smartroutine.SrLog
 import io.nyangmeong.smartroutine.ai.AiSettings
 import io.nyangmeong.smartroutine.recipe.Action
 import io.nyangmeong.smartroutine.recipe.Learner
-import io.nyangmeong.smartroutine.recipe.Recipe
 import io.nyangmeong.smartroutine.recipe.RecipeRepository
 import io.nyangmeong.smartroutine.recipe.SeenScreen
 import io.nyangmeong.smartroutine.recipe.SigFeatures
@@ -46,7 +45,6 @@ internal class MachineExecution(
     source: String,
 ) : RunBase(service, src.machine.id, src.machine.name, src.machine.notify, source) {
     val m: Machine = src.machine
-    private val notes = src.notes
     private val rec = Recognizer(m)
     private val planner = Planner(m)
     private val stab = Stabilizer(m.limit("recognizeMs"))
@@ -76,7 +74,6 @@ internal class MachineExecution(
         note("목표: ${m.goal}")
         note("상태 머신 실행 (v3): 상태 ${m.allStates.size}개, 전이 ${m.transitions.size}개")
         note("이정표: " + planner.milestones.joinToString(" → ") { "[${it.id}] ${describe(it)}" }.ifEmpty { "없음" })
-        notes.forEach { note("변환: $it") }
         if (m.judge == "ai") note("참고: judge=ai(AI 판단)는 아직 지원 안 함")
     }
 
@@ -120,7 +117,17 @@ internal class MachineExecution(
         val head = if (milestone) "이정표 ${passed + 1}/${planner.milestones.size}" else "길 " + path.joinToString(" → ") { it.id }
         note("── [${t.id}] ${describe(t)}  (${name(current)} → ${t.to?.joinToString { name(it) } ?: "모름"}, $head)")
         val before = snapshot()
+        switchedTo = null
         if (!act(t)) {
+            switchedTo?.let { s ->
+                // 이 전이의 요소는 가려져 있었다: 그 자식 상태에서는 다시 쓰지 않고, 자식의 전이(광고 닫기 등)부터
+                failedAt += t.id to s
+                uses[t.id] = n - 1
+                executed--
+                current = s
+                switchedTo = null
+                return
+            }
             failedAt += t.id to current
             fails[t.id] = (fails[t.id] ?: 0) + 1
             return
@@ -131,13 +138,40 @@ internal class MachineExecution(
         arrive(t, before)
     }
 
+    /** 요소를 기다리다 화면이 바뀐 자식 상태 ([interruptFind]). [step]이 실패로 치지 않고 거기서 다시 고른다 */
+    private var switchedTo: String? = null
+
+    /** 보통 누르기의 요소를 기다릴 때만 켠다 (차례로 누르기는 일부러 자식 상태를 오가므로 끔) */
+    private var watchSwitch = false
+
+    /**
+     * 요소를 기다리는 동안 화면이 지금 상태의 자식 상태로 바뀌었고, 그 자식에서 나가는 전이의 요소가 보이면 기다리지 않는다.
+     * 예: 앱이 뜬 뒤 1~2초 늦게 광고가 덮음(앱 화면 안의 뷰라 '스토어'로 도착한 뒤에 뜸). AI가 한 번 닫으면 광고 화면을 '스토어'의 자식과
+     * '닫기' 전이로 배우므로([Learner]), 다음부터는 '혜택'을 10초 기다리지 않고 바로 '닫기'를 누른다 (QA.md AI5)
+     */
+    override fun interruptFind(snap: ScreenSnapshot): Boolean {
+        if (!watchSwitch) return false
+        val k = rec.recognize(ScreenView.of(snap), finals = false) as? Recognizer.Result.Known ?: return false
+        val s = k.state.path
+        if (s == current || !Machine.within(s, current)) return false
+        val out = m.transitions.firstOrNull { t ->
+            s in t.from && t.id !in exclude && (t.id to s) !in failedAt &&
+                (t.action as? Action.Tap)?.target?.let { snap.find(it) != null } == true
+        } ?: return false
+        note("화면이 ${name(s)}(으)로 바뀜: [${out.id}] ${describe(out)}가 보여 기다리지 않음")
+        switchedTo = s
+        return true
+    }
+
     /** 동작. 요소를 못 찾았거나 누르기가 안 되면 false (이 상태에서 이 전이를 빼고 다시 고른다) */
     private suspend fun act(t: Transition): Boolean {
         when (val a = t.action) {
             is Action.Tap -> {
                 if (t.tryEach) return tryEach(t, a.target)
-                val el = findWithRetry(a.target, t.timeoutMs, t.scrollToFind)
+                watchSwitch = true
+                val el = try { findWithRetry(a.target, t.timeoutMs, t.scrollToFind) } finally { watchSwitch = false }
                 if (el == null) {
+                    if (switchedTo != null) return false
                     note("[${t.id}] 요소를 못 찾음: ${a.target} → 이 상태에서는 빼고 다시 고름")
                     return false
                 }
@@ -582,6 +616,8 @@ internal class MachineExecution(
         }
         aiRuns++
         val start = current
+        val startView = ScreenView.of(ScreenReader.snapshot(service))
+        retryStart = false
         val trace = mutableListOf<TraceStep>()
         var reachedFinal: String? = null
         handoff = null
@@ -590,11 +626,10 @@ internal class MachineExecution(
         val bare = m.allStates.firstOrNull { it.final == FinalKind.SUCCESS && it.isProgress }
         val ctx = GoalContext(
             service = service,
-            recipe = Recipe(m.id, m.name, m.goal, emptyList(), m.notify, m.ai),
+            machine = m,
             situation = situation,
             verify = m.allStates.firstOrNull { it.final == FinalKind.SUCCESS }?.conds?.seen?.firstOrNull(),
             flow = flowText(),
-            resume = emptyList(),
             note = ::note,
             checkpoint = {
                 waitIfPaused()
@@ -610,9 +645,8 @@ internal class MachineExecution(
                 reachedFinal = f.path
                 "끝 상태 ${name(f.path)}: " + evidence(f, snap)
             },
-            moved = { _, _, _ -> },
             expectedPackage = expectedPackage,
-            takeover = { snap, moved -> takeoverAt(snap, moved, start) },
+            takeover = { snap, moved -> takeoverAt(snap, moved, start, startView) },
             acted = { b, a, af -> trace += TraceStep(seenOf(b, if (trace.isEmpty()) start else null), a, seenOf(af, null)) },
             allowDone = bare != null,
         )
@@ -649,7 +683,8 @@ internal class MachineExecution(
                 traces += trace.toList() to ms
                 current = state
                 // AI가 같은 자리에서 다시 막히지 않게: 그 상태에서 실패했던 전이는 다시 해 볼 수 있다 (화면이 바뀌었을 수 있음)
-                failedAt.removeAll { it.second == state && state != start }
+                // 출발 상태로 돌아왔어도 화면이 크게 바뀌었으면(가린 광고를 닫음) 거기서 실패한 전이도 다시
+                failedAt.removeAll { it.second == state && (state != start || retryStart) }
                 return true
             }
             is GoalOutcome.Failed -> {
@@ -659,11 +694,18 @@ internal class MachineExecution(
         }
     }
 
+    /** AI가 출발 상태로 돌아왔는데 화면이 크게 바뀌어(가린 것을 치움) 거기서 실패한 전이를 다시 해 볼 때 */
+    private var retryStart = false
+
     /** AI가 본 화면에서 상태 머신이 이어받을 수 있으면 그 이유 (명세 5.4) */
-    private fun takeoverAt(snap: ScreenSnapshot, moved: Boolean, start: String): String? {
-        val k = rec.recognize(ScreenView.of(snap), finals = false) as? Recognizer.Result.Known ?: return null
+    private fun takeoverAt(snap: ScreenSnapshot, moved: Boolean, start: String, startView: ScreenView): String? {
+        val view = ScreenView.of(snap)
+        val k = rec.recognize(view, finals = false) as? Recognizer.Result.Known ?: return null
         val s = k.state.path
         if (!moved && s == start) return null
+        retryStart = moved && s == start &&
+            ScreenPrint.jaccard(SigFeatures.of(startView, m.id).toSet(), SigFeatures.of(view, m.id).toSet()) < Learner.OVERLAY_JACCARD
+        val failedAt = if (retryStart) this.failedAt.filterNot { it.second == s }.toSet() else this.failedAt
         // AI가 지금 이정표의 일을 대신 해서 그 도착 상태에 옴 (바뀐 버튼 글자를 누름 등) → 그 이정표는 지난 것으로
         val cur = planner.milestones.getOrNull(passed)
         val p0 = if (moved && cur != null && cur.to.orEmpty().any { Machine.within(s, it) } && !planner.isAt(s, cur.from)) passed + 1 else passed
@@ -671,7 +713,7 @@ internal class MachineExecution(
             handoff = s to p0
             return "상태 머신이 ${name(s)}에서 이어받음" + if (p0 > passed) " (AI가 이정표 ${describe(cur!!)}를 대신 함)" else ""
         }
-        // 뒤 이정표의 요소가 보임: 그 이정표로 (v2 목표 복구의 "요소가 보이면 복귀"와 같음).
+        // 뒤 이정표의 요소가 보임: 그 이정표로 (AI 중에 길에 다시 닿음).
         // 화면 구조가 같아 상태로는 못 가르는 곳(YouTube 재생목록 화면 = 내 페이지)에서 AI가 앞 일을 대신 했을 때
         if (moved) for (p in passed + 1 until planner.milestones.size) {
             val mk = planner.milestones[p]
@@ -733,9 +775,9 @@ internal class MachineExecution(
         if (changes.isNotEmpty()) note("배운 것: " + changes.joinToString("; "))
         if (visits.isNotEmpty()) note("화면 특징을 센 상태: " + visits.keys.joinToString { name(it) })
         val file = src.file
-        if (src.isV3 && file == null) {
-            // 내장 v3: 사용 기록·특징만으로는 사본을 만들지 않는다(앱 업데이트로 바뀐 내장본을 가리지 않게).
-            // AI가 찾은 길은 사용자 폴더에 같은 id로 저장해 다음부터 쓴다 (예전 형식의 AI 개선과 같은 규칙)
+        if (file == null) {
+            // 내장 레시피: 사용 기록·특징만으로는 사본을 만들지 않는다(앱 업데이트로 바뀐 내장본을 가리지 않게).
+            // AI가 찾은 길은 사용자 폴더에 같은 id로 저장해 다음부터 쓴다
             if (!learnedPath) {
                 note("내장 레시피라 사용 기록·화면 특징은 저장하지 않음")
                 return
@@ -753,10 +795,6 @@ internal class MachineExecution(
             )
             return
         }
-        if (!src.isV3 || file == null) {
-            note("v3 레시피 파일이 아니라(v2 파일, 실행할 때만 바꿈) 배운 것·사용 기록을 저장하지 않음")
-            return
-        }
         RecipeRepository.saveMachine(file, mm).fold(
             onSuccess = {
                 note("레시피에 저장 (사용 기록" + (if (learnedPath) ", AI가 찾은 길" else "") + (if (visits.isNotEmpty()) ", 화면 특징" else "") + ")")
@@ -771,7 +809,7 @@ internal class MachineExecution(
     }
 
     companion object {
-        /** 앱 실행·링크 열기는 첫 화면까지 오래 걸릴 수 있다 (v2 기본과 같음) */
+        /** 앱 실행·링크 열기는 첫 화면까지 오래 걸릴 수 있다 */
         private const val LAUNCH_MS = 15_000L
 
         /** 자식 상태를 찾아 넘기는 최대 번수와, 넘긴 뒤 기다림 */

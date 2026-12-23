@@ -33,25 +33,25 @@ object Examples {
         }
     """.trimIndent()
 
-    /** 녹화 + AI가 고친 YouTube 레시피 모양 (화면 이름은 지어낸 것) */
-    val ytV2 = """
+    /** 녹화 + AI가 공지 팝업 닫기를 배운 YouTube 레시피 모양 (화면 이름은 지어낸 것) */
+    val ytV3 = """
         {
-          "id": "rec_yt", "name": "셔플", "goal": "재생목록 셔플",
-          "screens": {
-            "YouTube [홈]": { "activity": "com.google.app.MainActivity", "selected": ["홈"] },
-            "YouTube [내 페이지]": { "activity": "com.google.app.MainActivity", "selected": ["내 페이지"] },
-            "YouTube: 노래 모음 [내 페이지]": { "activity": "com.google.app.MainActivity", "heading": "노래 모음", "selected": ["내 페이지"] },
-            "팝업 창": { "activity": "com.google.app.MainActivity" }
+          "format": 3, "id": "rec_yt", "name": "셔플", "goal": "재생목록 셔플", "app": "yt.app",
+          "states": {
+            "YouTube": { "activity": "com.google.app.MainActivity", "states": {
+              "홈": { "selected": ["홈"], "states": { "'확인' 보임": { "seen": ["확인"] } } },
+              "내 페이지": { "selected": ["내 페이지"] },
+              "노래 모음 [내 페이지]": { "heading": "노래 모음", "selected": ["내 페이지"] },
+              "팝업": { "popup": true } } },
+            "완료": { "final": "success", "seen": [{ "textContains": ["동영상 재생"] }], "recentMs": 20000 }
           },
-          "steps": [
-            { "action": "launch", "package": "yt.app" },
-            { "action": "ifSeen", "target": { "textAny": ["확인"] }, "timeoutMs": 1500, "note": "AI가 추가: 가끔 끼어드는 화면 닫기",
-              "steps": [ { "action": "tap", "target": { "textAny": ["확인"] }, "settleMs": 1500 } ] },
-            { "action": "tap", "target": { "textAny": ["내 페이지"] }, "screen": "YouTube [홈]" },
-            { "action": "tap", "target": { "textContains": "노래 모음" }, "screen": "YouTube [내 페이지]" },
-            { "action": "tap", "target": { "textAny": ["옵션 더보기"] }, "screen": "YouTube: 노래 모음 [내 페이지]" },
-            { "action": "tap", "target": { "textAny": ["셔플"] }, "screen": "팝업 창" },
-            { "action": "verify", "target": { "textContains": "동영상 재생" }, "recentMs": 20000 }
+          "transitions": [
+            { "id": "t1", "route": 1, "from": "@start", "launch": "yt.app", "to": ["YouTube/홈/'확인' 보임", "YouTube/홈"], "effect": "none", "by": "record" },
+            { "id": "t2", "from": "YouTube/홈/'확인' 보임", "tap": "확인", "to": "YouTube/홈", "effect": "unknown", "by": "ai" },
+            { "id": "t3", "route": 2, "from": "YouTube/홈", "tap": "내 페이지", "to": "YouTube/내 페이지", "effect": "none", "by": "record" },
+            { "id": "t4", "route": 3, "from": "YouTube/내 페이지", "tap": { "textContains": ["노래 모음"] }, "to": "YouTube/노래 모음 [내 페이지]", "effect": "needed", "by": "record" },
+            { "id": "t5", "route": 4, "from": "YouTube/노래 모음 [내 페이지]", "tap": "옵션 더보기", "to": "YouTube/팝업", "effect": "none", "by": "record" },
+            { "id": "t6", "route": 5, "from": "YouTube/팝업", "tap": "셔플", "to": "완료", "effect": "needed", "by": "record" }
           ]
         }
     """.trimIndent()

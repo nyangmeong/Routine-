@@ -1,7 +1,6 @@
 package io.nyangmeong.smartroutine.recipe
 
 import io.nyangmeong.smartroutine.recipe.Planner.Next
-import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -91,8 +90,8 @@ class PlannerTest {
         assertEquals(listOf("t2") to true, run(p.next("A", 0)))
     }
 
-    @Test fun `녹화 YouTube 변환 - 공지 팝업 화면에서도 탭 누르기가 먼저, 실패하면 AI가 찾은 갈래`() {
-        val m = V2ToV3.convert(JSONObject(Examples.ytV2)).machine
+    @Test fun `녹화 YouTube - 공지 팝업 화면에서도 탭 누르기가 먼저, 실패하면 AI가 찾은 갈래`() {
+        val m = MachineJson.parse(Examples.ytV3, "yt")
         val p = Planner(m)
         val tab = m.transitions.first { (it.action as? Action.Tap)?.target?.textAny == listOf("내 페이지") }.id
         val ai = m.transitions.first { it.by == By.AI }.id

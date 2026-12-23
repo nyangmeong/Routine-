@@ -1,20 +1,20 @@
 {
+  "format": 3,
   "id": "settings_test",
   "name": "엔진 테스트 (설정 > 휴대전화 정보)",
   "goal": "설정 앱에서 휴대전화 정보 화면을 열고 안드로이드 버전이 보이는지 확인한다",
-  "steps": [
-    { "action": "launch", "package": "com.android.settings" },
+  "app": "com.android.settings",
+  "_note": "에뮬레이터에서도 돌도록 설정 첫 화면은 액티비티를 적지 않은 진행 상태(다음에 누를 요소가 보이면 들어온 것)",
+  "states": {
+    "설정": {},
+    "휴대전화 정보": { "final": "success", "seen": [{ "textAny": ["Android version", "Android 버전", "소프트웨어 정보", "Software information"] }] }
+  },
+  "transitions": [
+    { "id": "t1", "route": 1, "from": "@start", "launch": "com.android.settings", "to": "설정" },
     {
-      "action": "tap",
-      "target": { "textAny": ["폰 정보", "휴대전화 정보", "휴대폰 정보", "디바이스 정보", "About phone", "About emulated device", "About device"] },
-      "scroll": true,
-      "timeoutMs": 15000
-    },
-    {
-      "action": "verify",
-      "target": { "textAny": ["Android version", "Android 버전", "소프트웨어 정보", "Software information"] }
-    },
-    { "action": "screenshot" },
-    { "action": "home" }
+      "id": "t2", "route": 2, "from": "설정",
+      "tap": { "textAny": ["폰 정보", "휴대전화 정보", "휴대폰 정보", "디바이스 정보", "About phone", "About emulated device", "About device"] },
+      "scrollToFind": true, "timeoutMs": 15000, "then": [{ "wait": 1000 }, { "screenshot": true }], "to": "휴대전화 정보"
+    }
   ]
 }

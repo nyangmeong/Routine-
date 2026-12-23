@@ -12,6 +12,7 @@ import io.nyangmeong.smartroutine.recipe.TraceStep
 import io.nyangmeong.smartroutine.recipe.FinalKind
 import io.nyangmeong.smartroutine.recipe.MState
 import io.nyangmeong.smartroutine.recipe.Machine
+import io.nyangmeong.smartroutine.recipe.MachineJson
 import io.nyangmeong.smartroutine.recipe.Planner
 import io.nyangmeong.smartroutine.recipe.Recognizer
 import io.nyangmeong.smartroutine.recipe.ScreenView
@@ -87,7 +88,7 @@ internal class MachineExecution(
                 is Planner.Next.Finished -> return finished(n.state)
                 is Planner.Next.NoPath -> {
                     val why = "${name(current)}에서 목표(${n.goal.joinToString { name(it) }})로 가는 길이 없음" + failedText()
-                    if (!tryAny() && !ai(noPathSituation(n.goal))) throw StepFailed(why + (lastAiFail?.let { " / AI: $it" } ?: ""))
+                    if (!tryAny() && !revealChild() && !ai(noPathSituation(n.goal))) throw StepFailed(why + (lastAiFail?.let { " / AI: $it" } ?: ""))
                 }
                 is Planner.Next.Run -> step(n.t, n.milestone, n.path)
             }
@@ -322,6 +323,39 @@ internal class MachineExecution(
             }
         }
         throw StepFailed("$what 알아보지 못함 (@any 전이 뒤에도)")
+    }
+
+    /** [revealChild]를 이미 해 본 상태 (한 실행에 상태마다 한 번) */
+    private val revealed = HashSet<String>()
+
+    /**
+     * 아는 상태에서 길이 없을 때, AI 전에: 화면을 아래로 넘기며 그 상태의 자식 상태(`seen` 요소)가 나오는지 본다 (명세 5.1).
+     * 긴 웹 페이지처럼 자식을 가르는 버튼이 첫 화면 아래에 있으면 인식은 넘기지 않으므로 부모로만 알아본다
+     * (갤스 출석 페이지의 '출석체크하기'). 자식이 인식되면 거기서 다시 길을 고른다
+     */
+    private suspend fun revealChild(): Boolean {
+        val cur = m.state(current) ?: return false
+        val kids = m.allStates.filter { it.path != cur.path && Machine.within(it.path, cur.path) && it.conds.seen.isNotEmpty() }
+        if (kids.isEmpty() || !revealed.add(cur.path)) return false
+        val expected = kids.map { it.path }
+        note("${name(current)}의 자식 상태(${expected.joinToString { name(it) }})를 찾아 화면을 넘겨 봄")
+        repeat(REVEAL_SCROLLS) { i ->
+            waitIfPaused()
+            if (!service.scroll(ScreenReader.snapshot(service).mainScrollable(), true)) {
+                note("더 넘길 수 없음 (${i}번 넘김)")
+                return false
+            }
+            delay(REVEAL_SETTLE_MS)
+            val r = recognize(snapshot(), expected)
+            val path = (r as? Recognizer.Result.Known)?.state?.path
+            if (path != null && path != cur.path && Machine.within(path, cur.path)) {
+                note("넘겨서 찾음 (${i + 1}번): ${name(path)}")
+                current = path
+                return true
+            }
+        }
+        note("${REVEAL_SCROLLS}번 넘겨도 자식 상태가 안 보임")
+        return false
     }
 
     /** 모르는 상태에서 `@any` 전이 (명세 4.3): 누를 요소가 지금 보이는 것 하나 */
@@ -582,8 +616,28 @@ internal class MachineExecution(
         if (changes.isNotEmpty()) note("배운 것: " + changes.joinToString("; "))
         if (visits.isNotEmpty()) note("화면 특징을 센 상태: " + visits.keys.joinToString { name(it) })
         val file = src.file
+        if (src.isV3 && file == null) {
+            // 내장 v3: 사용 기록·특징만으로는 사본을 만들지 않는다(앱 업데이트로 바뀐 내장본을 가리지 않게).
+            // AI가 찾은 길은 사용자 폴더에 같은 id로 저장해 다음부터 쓴다 (예전 형식의 AI 개선과 같은 규칙)
+            if (!learnedPath) {
+                note("내장 레시피라 사용 기록·화면 특징은 저장하지 않음")
+                return
+            }
+            runCatching { RecipeRepository.save(service.applicationContext, m.id, MachineJson.write(mm), backup = false) }.fold(
+                onSuccess = {
+                    note("내장 레시피를 사용자 폴더에 저장 (AI가 찾은 길): ${it.name}")
+                    Notifier.info(service.applicationContext, "레시피를 고쳤습니다: ${m.name}", changes.joinToString("\n"))
+                },
+                onFailure = {
+                    SrLog.e(TAG, "[$runId] 내장 레시피 저장 실패", it)
+                    note("레시피 저장 실패: ${it.message}")
+                    Notifier.info(service.applicationContext, "레시피 저장 실패: ${m.name}", it.message ?: it.javaClass.simpleName)
+                },
+            )
+            return
+        }
         if (!src.isV3 || file == null) {
-            note("v3 레시피 파일이 아니라(" + (if (file == null) "내장" else "v2 파일, 실행할 때만 바꿈") + ") 배운 것·사용 기록을 저장하지 않음")
+            note("v3 레시피 파일이 아니라(v2 파일, 실행할 때만 바꿈) 배운 것·사용 기록을 저장하지 않음")
             return
         }
         RecipeRepository.saveMachine(file, mm).fold(
@@ -602,5 +656,9 @@ internal class MachineExecution(
     companion object {
         /** 앱 실행·링크 열기는 첫 화면까지 오래 걸릴 수 있다 (v2 기본과 같음) */
         private const val LAUNCH_MS = 15_000L
+
+        /** 자식 상태를 찾아 넘기는 최대 번수와, 넘긴 뒤 기다림 */
+        private const val REVEAL_SCROLLS = 4
+        private const val REVEAL_SETTLE_MS = 800L
     }
 }

@@ -81,9 +81,9 @@ class MachineTest {
         }
     }
 
-    // ── v2 → v3 ──
+    // ── v2 → v3 (예전 내장 레시피 원본: src/test/resources/v2) ──
 
-    private fun asset(name: String) = JSONObject(File("src/main/assets/recipes/$name").readText())
+    private fun asset(name: String) = JSONObject(File("src/test/resources/v2/$name").readText())
 
     private fun roundTrip(m: Machine) {
         val text = MachineJson.write(m)

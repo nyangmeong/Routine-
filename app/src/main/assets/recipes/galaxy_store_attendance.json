@@ -1,41 +1,51 @@
 {
+  "format": 3,
   "id": "galaxy_store_attendance",
   "name": "갤럭시 스토어 출석",
   "goal": "갤럭시 스토어 혜택 탭의 출석체크 페이지(위클리 출석체크)로 가서 '출석체크하기' 버튼을 눌러 오늘 출석 도장을 받는다. 스토어 업데이트 안내가 나오면 업데이트한다. 새 주차(월요일)라 '이벤트 참여하기'와 동의가 나오면 참여·동의한 뒤 출석한다.",
-  "steps": [
-    { "action": "launch", "package": "com.sec.android.app.samsungapps", "timeoutMs": 15000 },
-    {
-      "action": "ifSeen",
-      "target": { "textAny": ["업데이트", "Update"], "className": "Button" },
-      "timeoutMs": 4000,
-      "steps": [
-        { "action": "tap", "target": { "textAny": ["업데이트", "Update"], "className": "Button" } },
-        { "action": "waitAppUpdated", "package": "com.sec.android.app.samsungapps", "timeoutMs": 300000 },
-        { "action": "launch", "package": "com.sec.android.app.samsungapps", "timeoutMs": 15000 }
-      ]
+  "app": "com.sec.android.app.samsungapps",
+  "states": {
+    "스토어": {
+      "activity": ".SamsungAppsMainActivity",
+      "states": {
+        "혜택": { "selected": ["혜택"] },
+        "업데이트 안내": { "popup": true, "seen": [{ "textAny": ["업데이트", "Update"], "className": "Button" }] }
+      }
     },
-    { "action": "tap", "target": { "textAny": ["혜택", "Benefits"] }, "timeoutMs": 10000, "settleMs": 2000 },
-    { "action": "tap", "target": { "textAny": ["출석체크", "출석 체크"] }, "timeoutMs": 10000, "settleMs": 3000 },
-    {
-      "action": "tap",
-      "target": { "textAny": ["출석체크하기", "출석 체크하기", "이벤트 참여하기", "참여하기"] },
-      "scroll": true, "timeoutMs": 20000, "settleMs": 800
+    "출석 페이지": {
+      "activity": ".promotion.gmp.GmpWebViewActivity",
+      "heading": "위클리 출석체크",
+      "states": {
+        "참여 전": { "seen": [{ "textAny": ["이벤트 참여하기"] }] },
+        "동의": { "seen": [{ "textAny": ["동의", "동의하기", "모두 동의", "전체 동의", "동의하고 참여하기", "동의 후 참여하기"] }] },
+        "출석 전": { "seen": [{ "textAny": ["출석체크하기", "출석 체크하기"] }] },
+        "이미 함": { "final": "already", "anytime": true, "seen": [{ "textContains": ["이미 출석", "출석하셨습니다"] }] }
+      }
     },
-    { "action": "screenshot" },
+    "완료": {
+      "final": "success",
+      "anytime": true,
+      "seen": [{ "textContains": ["출석 체크가 완료", "출석체크가 완료", "출석이 완료", "출석 완료"] }],
+      "recentMs": 20000
+    }
+  },
+  "transitions": [
+    { "id": "t1", "route": 1, "from": "@start", "launch": "com.sec.android.app.samsungapps", "to": "스토어", "arriveMs": 15000 },
     {
-      "action": "ifSeen",
-      "target": { "textAny": ["동의", "동의하기", "모두 동의", "전체 동의", "동의하고 참여하기", "동의 후 참여하기"] },
-      "timeoutMs": 4000,
-      "steps": [
-        { "action": "tap", "target": { "textAny": ["동의", "동의하기", "모두 동의", "전체 동의", "동의하고 참여하기", "동의 후 참여하기"] }, "settleMs": 1500 },
-        { "action": "tap", "target": { "textAny": ["확인", "참여하기", "이벤트 참여하기"] }, "optional": true, "settleMs": 2000 },
-        { "action": "tap", "target": { "textAny": ["출석체크하기", "출석 체크하기"] }, "scroll": true, "optional": true, "timeoutMs": 15000, "settleMs": 2500 }
-      ]
+      "id": "t2", "from": "스토어/업데이트 안내", "tap": { "textAny": ["업데이트", "Update"], "className": "Button" },
+      "then": [{ "waitAppUpdated": "com.sec.android.app.samsungapps", "timeoutMs": 300000 }], "to": "@start"
+    },
+    { "id": "t3", "route": 2, "from": "스토어", "tap": { "textAny": ["혜택", "Benefits"] }, "to": "스토어/혜택", "timeoutMs": 10000, "settleMs": 2000 },
+    { "id": "t4", "route": 3, "from": "스토어/혜택", "tap": { "textAny": ["출석체크", "출석 체크"] }, "to": "출석 페이지", "timeoutMs": 10000, "settleMs": 3000 },
+    { "id": "t5", "from": "출석 페이지/참여 전", "tap": { "textAny": ["이벤트 참여하기"] }, "to": ["출석 페이지/동의", "출석 페이지/출석 전"], "settleMs": 1500 },
+    {
+      "id": "t6", "from": "출석 페이지/동의",
+      "tap": { "textAny": ["동의", "동의하기", "모두 동의", "전체 동의", "동의하고 참여하기", "동의 후 참여하기"] },
+      "to": "출석 페이지/출석 전", "settleMs": 1500
     },
     {
-      "action": "verify",
-      "target": { "textContains": ["출석 체크가 완료", "출석체크가 완료", "출석이 완료", "이미 출석", "출석 완료", "출석하셨습니다"] },
-      "timeoutMs": 6000, "recentMs": 20000
+      "id": "t7", "route": 4, "from": "출석 페이지/출석 전", "tap": { "textAny": ["출석체크하기", "출석 체크하기"] },
+      "scrollToFind": true, "timeoutMs": 20000, "settleMs": 800, "then": [{ "screenshot": true }], "to": "완료", "assume": true
     }
   ]
 }

@@ -42,7 +42,7 @@
 | 코드 | 역할 |
 |---|---|
 | `service/RoutineAccessibilityService.kt` | 접근성 서비스. 누르기(ACTION_CLICK, 안 되면 좌표 제스처), 스크롤, 앱 실행, 뒤로/홈, 스크린샷. 실행·녹화가 이 서비스의 scope에서 돈다 |
-| `service/RunOverlay.kt` | 실행 중 팝업(경과 시간·일시정지·중지), 녹화 팝업(● ✓ ✕), 녹화 질문 카드 |
+| `service/RunOverlay.kt` | 실행 중 팝업(경과 시간·일시정지·중단), 녹화 팝업(● ✓ ✕), 녹화 질문 카드 |
 | `screen/ScreenReader.kt`, `ScreenPrint.kt` | 화면을 `UiElement` 목록으로 읽기·찾기·덤프, 화면 지문(지금 어느 화면인지)·화면 이력·맴돎 감지 |
 | `recipe/Machine.kt` | v3 모델(상태·전이·효과·`sig`)과 파일 읽기·쓰기·검사(`MachineJson`) |
 | `recipe/Recognizer.kt` | 화면 → 상태 인식, 화면 특징 뽑기 |
@@ -52,7 +52,7 @@
 | `recipe/MachineEdit.kt` | 편집 화면 계산(경로 보기, 이름 바꾸기, 조건으로 올리기 등) |
 | `recipe/Recipe.kt`, `JsonFormat.kt` | 찾기 조건 `Selector`, 화면 힌트, AI 방식, 파일 쓰기 형식(짧은 것은 한 줄) |
 | `recipe/RecipeRepository.kt` | 내장(assets)·사용자 레시피 읽기/저장, 백업·휴지통·숨김·순서 |
-| `runner/RecipeRunner.kt` | 실행 시작·중복 방지·일시정지·중지, AI 목표 복구 연결(`GoalRecovery`) |
+| `runner/RecipeRunner.kt` | 실행 시작·중복 방지·일시정지·중단, AI 목표 복구 연결(`GoalRecovery`) |
 | `runner/MachineExecution.kt`, `RunBase.kt` | 상태 머신 실행기와 그 바탕(기록·알림·다른 앱 감지·요소 찾기) |
 | `runner/RunStorage.kt`, `Notifier.kt`, `StopReceiver.kt` | 실행 기록 파일, 알림, 알림의 [중단] 버튼 |
 | `ai/AiRecovery.kt` | AI가 목표를 보고 움직이기(`reachGoal`) |
@@ -183,7 +183,7 @@
 
 1. **접근성 서비스 켜기**: 설정 > 접근성 > 설치된 앱 > SmartRoutine. 화면 읽기와 누르기에 필요합니다.
    설정에서 켜져 있는데 연결이 안 되면(앱을 다시 설치한 직후 등) 껐다 켭니다. 메인 화면 설정 탭의 "준비 상태"에 보입니다.
-2. **알림 허용**: 결과 알림, 실행 중 알림의 [중단] 버튼, 오류 알림에 필요합니다.
+2. **알림 허용**: 결과 알림, 오류 알림, (화면 팝업을 끈 때) 실행 중 알림의 [중단] 버튼에 필요합니다.
 3. **AI 복구(선택)**: 메인 화면 설정 탭 "AI 복구"
    - 로컬: [모델 받기 (2.5GB)] → Gemma 4 E2B를 `files/models/`에 받습니다(Wi-Fi 권장, 이어받기 지원).
    - 클라우드: Google AI Studio의 API 키를 넣고 [저장] → [연결 테스트]. 키는 이 폰의 앱 설정에만 저장되고 백업에서 빠집니다.
@@ -204,7 +204,7 @@
 | 딥링크 | 하는 일 |
 |---|---|
 | `smartroutine://run/<id>` | 레시피 실행. 이미 실행 중이거나 녹화 중이면 알림으로 알리고 건너뜀 |
-| `smartroutine://stop` | 실행 중지 |
+| `smartroutine://stop` | 실행 중단 |
 | `smartroutine://pause`, `smartroutine://resume` | 일시정지 / 재개 |
 | `smartroutine://record/start`, `record/save`, `record/cancel` | 녹화 시작 / 저장 / 취소 |
 | `smartroutine://dump?delay=초` | 몇 초 뒤 화면 구조를 `dumps/`에 저장 (기본 5초, 0~60) |
@@ -403,15 +403,16 @@
 | 성공 | 끝 상태(`success`) 인식, 또는 추정 성공(`assume`·조건 없는 끝에서 반응 있음·AI 판단) |
 | 이미 완료 | `already` 끝 상태 |
 | 실패 | `fail` 끝 상태, 길도 AI도 안 됨, 제한값 넘김, 맴돎 |
-| 중단 | 사용자 중지, 다른 앱 사용 |
+| 중단 | 사용자 중단, 다른 앱 사용 |
 
 성공이면 배운 것을 저장합니다([8장](#8-배우기)). 실패하면 그 순간 화면 덤프와 함께 알립니다.
 
 ### 5.3 실행 중 화면과 멈추기
 
-- 화면 오른쪽 아래 팝업: 경과 시간 · ❚❚ 일시정지(누르면 ▶ 재개) · ✕ 중지. 설정 탭에서 끌 수 있습니다.
+- 화면 오른쪽 아래 팝업: 경과 시간 · ❚❚ 일시정지(누르면 ▶ 재개) · ✕ 중단. 설정 탭에서 끌 수 있습니다.
 - 일시정지 중엔 단계·경과 시간이 멈추고, 다른 앱을 써도 자동 중단되지 않습니다. 재개하면 실행하던 앱을 다시 앞으로 가져옵니다.
-- 실행 중 알림의 [중단], `smartroutine://stop`·`pause`·`resume`.
+- 실행 중 알림([중단] 버튼)은 **화면 팝업을 끈 때만** 뜹니다. 팝업이 켜져 있으면 알림은 결과 알림 하나뿐이라, 모드 및 루틴의 알림 트리거에 실행 중 알림이 잡히지 않습니다.
+- `smartroutine://stop`·`pause`·`resume`.
 - **자동 중단**: 레시피의 앱이 아닌 다른 앱이 2초 넘게 앞에 있으면 "폰을 쓰는 중"으로 보고 멈춥니다(알림창 내리기는 제외).
 
 ### 5.4 실행 기록
@@ -492,7 +493,7 @@ AI가 한 번 움직일 때마다 화면을 다시 인식하고, 아래 중 하�
 | 잘하는 것 | 단순한 화면에서 하나 고르기 | 여러 번 이어지는 판단 |
 
 둘이 할 수 있는 일은 같고 정확도와 속도만 다릅니다. 한쪽이 안 되면(모델 없음, 키 없음, 오류, "없음") 다른 쪽에 묻습니다.
-AI 코드는 중지를 오류로 삼키지 않도록 `CancellationException`을 먼저 다시 던집니다.
+AI 코드는 중단를 오류로 삼키지 않도록 `CancellationException`을 먼저 다시 던집니다.
 
 ---
 

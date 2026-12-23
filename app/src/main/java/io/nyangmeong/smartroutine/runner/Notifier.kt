@@ -56,7 +56,7 @@ object Notifier {
         val n = NotificationCompat.Builder(context, CH_RUN)
             .setSmallIcon(android.R.drawable.ic_media_play)
             .setContentTitle("▶ $recipeName 실행 중")
-            .setContentText("화면 팝업의 ❚❚ 일시정지 · ✕ 중지, 또는 [중단]. 다른 앱으로 이동해도 멈춥니다")
+            .setContentText("[중단] 또는 smartroutine://stop. 다른 앱으로 이동해도 멈춥니다")
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .addAction(android.R.drawable.ic_media_pause, "중단", stop)

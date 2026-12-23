@@ -68,7 +68,7 @@ interface GoalRecovery {
  * - 한 번에 하나만 실행 (루틴이 두 번 호출되거나 버튼을 연타해도 겹치지 않게)
  * - 성공/실패와 상관없이 마지막에 스크린샷 + 실행 로그를 저장하고 알림을 띄운다
  * - 실패하면 그 순간의 화면 덤프를 로그에 넣는다 → 레시피를 고칠 때 바로 쓸 수 있다
- * - 폰을 쓰는 중에 돌 수 있으므로 언제든 멈추거나 쉴 수 있다: 화면 팝업(‖ 일시정지 · ✕ 중지), 알림의 [중단],
+ * - 폰을 쓰는 중에 돌 수 있으므로 언제든 멈추거나 쉴 수 있다: 화면 팝업(‖ 일시정지 · ✕ 중단), 알림의 [중단],
  *   smartroutine://stop · pause · resume,
  *   그리고 사용자가 다른 앱으로 넘어가면 자동 중단 ([LEAVE_GRACE_MS] 이상 다른 앱이 앞에 있으면)
  * - 갇힘 방지: 같은 화면 맴돎 감지, 일시정지 최대 [MAX_PAUSE_MS] (AI 복구 횟수·시간 제한은 실행기와 AI 쪽에)
@@ -158,12 +158,16 @@ object RecipeRunner {
         currentService = service
         job = service.scope.launch {
             try {
-                Notifier.running(service.applicationContext, name)
+                // 실행 중 알림은 화면 팝업을 끈 때만 (중단 수단). 켜 두면 알림 트리거(모드 및 루틴)에
+                // 레시피 이름이 든 알림이 하나 더 잡히지 않게 결과 알림만 남긴다 (사용자 요청)
                 if (AppSettings.load(service).showOverlay) {
+                    SrLog.d(TAG, "화면 팝업 표시 (실행 중 알림 없음)")
                     service.overlay.show(
                         onTogglePause = { togglePause("화면 팝업 ‖/▶") ?: false },
                         onStop = { stop("화면 팝업 ✕") },
                     )
+                } else {
+                    Notifier.running(service.applicationContext, name)
                 }
                 val pauseWatch = launch { watchPause(id) }
                 try {

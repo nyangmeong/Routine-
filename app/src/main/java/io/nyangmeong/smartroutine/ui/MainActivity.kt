@@ -661,7 +661,7 @@ class MainActivity : ComponentActivity() {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Text("실행 중 화면 팝업")
-                        Text("오른쪽 아래에 경과 시간 · ❚❚ 일시정지 · ✕ 중지", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text("오른쪽 아래에 경과 시간 · ❚❚ 일시정지 · ✕ 중단. 끄면 대신 실행 중 알림([중단])이 뜹니다", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     Switch(checked = overlay, onCheckedChange = { overlay = it })
                 }

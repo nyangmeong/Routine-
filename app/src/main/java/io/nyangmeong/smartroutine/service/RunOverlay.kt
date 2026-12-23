@@ -22,7 +22,7 @@ import android.widget.TextView
 import io.nyangmeong.smartroutine.SrLog
 
 /**
- * 실행 중에 화면 오른쪽 아래에 뜨는 작은 팝업: [경과 시간] [‖ 일시정지 / ▶ 재개] [✕ 중지].
+ * 실행 중에 화면 오른쪽 아래에 뜨는 작은 팝업: [경과 시간] [‖ 일시정지 / ▶ 재개] [✕ 중단].
  * (삼성 루틴의 터치 매크로 실행 팝업과 같은 형식)
  *
  * 접근성 서비스의 TYPE_ACCESSIBILITY_OVERLAY 창이라 "다른 앱 위에 표시" 권한이 필요 없다.
@@ -247,8 +247,8 @@ class RunOverlay(private val service: AccessibilityService) {
             applyPaused(paused)
         }
         root.addView(pauseButton)
-        root.addView(button(Icon.Kind.CLOSE, "중지") {
-            SrLog.i(TAG, "✕ 중지 누름")
+        root.addView(button(Icon.Kind.CLOSE, "중단") {
+            SrLog.i(TAG, "✕ 중단 누름")
             onStop?.invoke()
         })
         return root

@@ -696,6 +696,7 @@ AI 질문 기록은 칩으로 켜서 봅니다.
 ## 15. 개발
 
 - 빌드: `./gradlew assembleDebug` (AGP 9.3.3, Gradle 9.5.0, compileSdk/targetSdk 37, minSdk 30). 단위 테스트: `./gradlew testDebugUnitTest`.
+- 배포용: `./gradlew assembleRelease` → `app/build/outputs/apk/release/`. arm64만 넣고(약 51MB, 디버그는 에뮬레이터용 x86_64도 넣어 약 90MB), 서명 키 경로·비밀번호는 git에 안 올라가는 `local.properties`의 `release.storeFile`·`release.storePassword`·`release.keyAlias`·`release.keyPassword`에서 읽습니다. 없으면 서명 없는 APK가 나옵니다. 디버그 빌드와 서명이 달라 서로 덮어 설치할 수 없습니다(지우고 설치하면 앱 폴더의 레시피도 지워짐).
 - 단위 테스트(72개)
   - 레시피: `MachineTest`(모델·파일·검사), `RecognizerTest`(인식, 덤프 화면 파일 `src/test/resources/screens/`), `PlannerTest`(길 고르기), `LearnerTest`(배우기), `RecordToV3Test`(녹화 → v3), `MachineEditTest`(편집 계산), `BuiltInTest`(내장 레시피가 v3이고 경고 없이 끝까지 길이 있음, 갤스는 실제 덤프 화면으로 인식). 같이 쓰는 예는 `Examples.kt`.
   - 공통: `SelectorTest`(`stableFor`), `ScreenPrintTest`(화면 지문), `RunStorageTest`(보관), `BlockedWordsTest`(AI가 누르지 않는 버튼).

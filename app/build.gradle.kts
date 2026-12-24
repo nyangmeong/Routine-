@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
@@ -19,12 +21,31 @@ android {
         targetSdk = 37
         versionCode = 1
         versionName = "0.1.0"
-        // LiteRT-LM 네이티브 라이브러리가 ABI마다 수십 MB라, 실기기(arm64)와 에뮬레이터(x86_64)만 넣는다
-        ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
+    }
+
+    // 릴리스 서명: 키 경로·비밀번호는 git에 안 올라가는 local.properties의 release.* 에서. 없으면 서명 없이 빌드
+    val localProps = Properties().apply {
+        rootProject.file("local.properties").takeIf { it.exists() }?.inputStream()?.use { load(it) }
+    }
+    val releaseKey = localProps.getProperty("release.storeFile")?.let { file(it) }?.takeIf { it.exists() }
+    signingConfigs {
+        if (releaseKey != null) create("release") {
+            storeFile = releaseKey
+            storePassword = localProps.getProperty("release.storePassword")
+            keyAlias = localProps.getProperty("release.keyAlias")
+            keyPassword = localProps.getProperty("release.keyPassword")
+        }
     }
 
     buildTypes {
+        debug {
+            // 실기기(arm64)와 에뮬레이터(x86_64)
+            ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
+        }
         release {
+            if (releaseKey != null) signingConfig = signingConfigs.getByName("release")
+            // LiteRT-LM 네이티브 라이브러리가 ABI마다 수십 MB라 배포본은 폰(arm64)만
+            ndk { abiFilters += listOf("arm64-v8a") }
             optimization {
                 enable = false
             }

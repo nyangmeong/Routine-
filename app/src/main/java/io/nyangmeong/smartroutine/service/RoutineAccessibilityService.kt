@@ -122,11 +122,11 @@ class RoutineAccessibilityService : AccessibilityService() {
         if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) trackActivity(event)
         if (type != AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED &&
             type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
-            type != AccessibilityEvent.TYPE_ANNOUNCEMENT &&
+            @Suppress("DEPRECATION") (type != AccessibilityEvent.TYPE_ANNOUNCEMENT) &&
             type != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
         ) return
         val text = buildList {
-            event.text?.forEach { t -> t?.toString()?.takeIf { it.isNotBlank() }?.let(::add) }
+            event.text.forEach { t -> t?.toString()?.takeIf { it.isNotBlank() }?.let(::add) }
             event.contentDescription?.toString()?.takeIf { it.isNotBlank() }?.let(::add)
         }.joinToString(" ").trim()
         if (text.isEmpty()) return

@@ -181,9 +181,10 @@ object RecipeRunner {
                 service.overlay.hide()
                 Notifier.clearRunning(service.applicationContext)
                 job = null
-                running.set(false)
-                // Gemma는 메모리를 약 3GB 쓰므로 실행이 끝나면 내려놓는다
+                // Gemma는 메모리를 약 3GB 쓰므로 실행이 끝나면 내려놓는다. 실행 표시를 풀기 전에:
+                // 풀고 나서 닫으면 바로 시작한 다음 실행이 불러 둔 엔진을 닫을 수 있다
                 if (GemmaLocal.isLoaded) withContext(NonCancellable) { GemmaLocal.close() }
+                running.set(false)
             }
         }
         return true

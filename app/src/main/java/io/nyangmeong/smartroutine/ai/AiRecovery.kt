@@ -422,9 +422,9 @@ object AiRecovery : GoalRecovery {
     private fun hasClickableParent(e: UiElement): Boolean {
         var n = runCatching { e.node.parent }.getOrNull()
         repeat(4) {
-            if (n == null) return false
-            if (n!!.isClickable) return true
-            n = runCatching { n!!.parent }.getOrNull()
+            val cur = n ?: return false
+            if (cur.isClickable) return true
+            n = runCatching { cur.parent }.getOrNull()
         }
         return false
     }

@@ -3,11 +3,11 @@ package io.nyangmeong.smartroutine.ui
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.List
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.KeyboardArrowDown
-import androidx.compose.material.icons.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Close
@@ -30,7 +30,7 @@ import androidx.compose.material3.FilledTonalIconButton
 import android.Manifest
 import android.content.ActivityNotFoundException
 import android.content.Intent
-import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.widget.Toast
@@ -84,7 +84,6 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.launch
-import androidx.core.content.ContextCompat
 import io.nyangmeong.smartroutine.SrLog
 import io.nyangmeong.smartroutine.ai.AiSettings
 import io.nyangmeong.smartroutine.ai.BlockedWords
@@ -164,7 +163,7 @@ class MainActivity : ComponentActivity() {
             a11yCanRead = RoutineAccessibilityService.instance?.canReadScreen == true,
             a11yCaps = RoutineAccessibilityService.instance?.capabilities ?: 0,
             a11yInSettings = RoutineAccessibilityService.isEnabledInSettings(this),
-            notifGranted = ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED,
+            notifGranted = Notifier.allowed(this),
             recipes = loaded.recipes,
             errors = loaded.errors,
             hidden = loaded.hidden,
@@ -365,7 +364,11 @@ class MainActivity : ComponentActivity() {
                 when (tab) {
                     0 -> RecipesTab(s, ready)
                     1 -> RecordTab()
-                    else -> SettingsTab(s) { notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) }
+                    else -> SettingsTab(s) {
+                        // 권한 요청은 Android 13부터. 그 전이나 이미 거부한 뒤에는 앱 알림 설정 화면으로
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        else startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, packageName))
+                    }
                 }
             }
         }
@@ -546,7 +549,7 @@ class MainActivity : ComponentActivity() {
 
         // 레시피를 손으로 쓰거나 문제를 조사할 때만 필요한 도구. 평소엔 접어 둔다
         TextButton(onClick = { devToolsOpen = !devToolsOpen }) {
-            Icon(if (devToolsOpen) Icons.Filled.KeyboardArrowDown else Icons.Filled.KeyboardArrowRight, contentDescription = null)
+            Icon(if (devToolsOpen) Icons.Filled.KeyboardArrowDown else Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null)
             Text("개발자 도구")
         }
         if (devToolsOpen) Card(Modifier.fillMaxWidth()) {

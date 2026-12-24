@@ -1,15 +1,12 @@
 package io.nyangmeong.smartroutine.runner
 
-import android.Manifest
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
-import androidx.core.content.ContextCompat
 import io.nyangmeong.smartroutine.SrLog
 import io.nyangmeong.smartroutine.ui.MainActivity
 
@@ -24,6 +21,12 @@ object Notifier {
     private const val CH_INFO = "info"
     private const val CH_RUN = "running"
     private const val RUNNING_ID = 1
+
+    /**
+     * 알림을 띄울 수 있는지. POST_NOTIFICATIONS 권한은 Android 13부터라 11·12에서 권한을 물으면 늘 거부로 나온다
+     * (그래서 그 기기에서 결과 알림이 모두 빠졌다, 2026-12-24 lint). 알림 설정 자체를 본다 (13 이상은 권한도 여기 반영됨)
+     */
+    fun allowed(context: Context): Boolean = NotificationManagerCompat.from(context).areNotificationsEnabled()
 
     fun ensureChannels(context: Context) {
         val nm = context.getSystemService(NotificationManager::class.java) ?: return
@@ -45,7 +48,7 @@ object Notifier {
     /** 실행 중 표시. [중단] 버튼으로 언제든 멈출 수 있다 (폰을 쓰는 중에 루틴이 돌 수 있으므로). */
     fun running(context: Context, recipeName: String) {
         ensureChannels(context)
-        if (ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+        if (!allowed(context)) {
             SrLog.w(TAG, "알림 권한 없음 → 실행 중 알림 생략 (중단은 smartroutine://stop 또는 다른 앱으로 이동)")
             return
         }
@@ -72,7 +75,7 @@ object Notifier {
 
     private fun post(context: Context, channel: String, title: String, message: String) {
         ensureChannels(context)
-        if (ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+        if (!allowed(context)) {
             SrLog.w(TAG, "알림 권한 없음 → 알림 생략: $title / $message")
             return
         }

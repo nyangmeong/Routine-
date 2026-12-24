@@ -306,7 +306,7 @@ class RecipeRecorder(private val service: RoutineAccessibilityService) {
             return
         }
         val node = event.source
-        val text = node?.text?.toString() ?: event.text?.joinToString("").orEmpty()
+        val text = node?.text?.toString() ?: event.text.joinToString("")
         val field = node?.let { "${it.viewIdResourceName}|${Rect().also(it::getBoundsInScreen).toShortString()}" }
         val id = node?.viewIdResourceName.orEmpty().takeIf { it.isNotEmpty() && Selector.isStableId(it) }
         synchronized(lock) {
@@ -419,7 +419,7 @@ class RecipeRecorder(private val service: RoutineAccessibilityService) {
     private fun selectorFor(node: AccessibilityNodeInfo?, event: AccessibilityEvent): Pick {
         val own = node?.let { it.text?.toString()?.trim().orEmpty().ifEmpty { it.contentDescription?.toString()?.trim().orEmpty() } }.orEmpty()
         val label = own.ifEmpty { node?.let { firstLabel(it, 0) }.orEmpty() }
-            .ifEmpty { event.text?.joinToString(" ")?.trim().orEmpty() }
+            .ifEmpty { event.text.joinToString(" ").trim() }
             .ifEmpty { event.contentDescription?.toString()?.trim().orEmpty() }
         val cls = node?.className?.toString()?.substringAfterLast('.') ?: event.className?.toString()?.substringAfterLast('.').orEmpty()
         if (label.isNotEmpty()) {

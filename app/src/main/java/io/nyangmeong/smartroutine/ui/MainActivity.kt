@@ -40,6 +40,9 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -93,6 +96,8 @@ import io.nyangmeong.smartroutine.ai.GemmaLocal
 import io.nyangmeong.smartroutine.ai.ModelDownloader
 import io.nyangmeong.smartroutine.entry.ShortcutPublisher
 import io.nyangmeong.smartroutine.recipe.Machine
+import io.nyangmeong.smartroutine.recipe.MachineEdit
+import io.nyangmeong.smartroutine.recipe.MachineJson
 import io.nyangmeong.smartroutine.recipe.RecipeRepository
 import io.nyangmeong.smartroutine.runner.Notifier
 import io.nyangmeong.smartroutine.runner.RecipeRunner
@@ -516,8 +521,85 @@ class MainActivity : ComponentActivity() {
             "누르면 홈으로 갑니다. 앱을 열고 평소처럼 누른 뒤, 화면 오른쪽 아래 팝업의 ✓로 저장합니다(✕ 취소). " +
                 "기록되지 않은 누르기(메뉴 항목 등)가 있으면 화면 카드로 무엇을 눌렀는지 묻습니다.",
         )
-        Hint("가끔만 나오는 화면(동의, 업데이트)은 한 번 녹화로는 알 수 없어, 레시피 편집에서 그 단계의 '건너뛰기'를 켜 두세요.")
+        Hint("녹화 때만 우연히 나온 화면(안내 등)의 단계는 다음 실행에서 그 화면이 안 나오면 건너뜁니다.")
         Hint("이름 없는 카드(재생목록 등)는 편집 화면에서 앱 실행 단계에 링크를 넣는 편이 확실합니다.")
+        HorizontalDivider()
+        Text("녹화 없이 만들기", style = MaterialTheme.typography.titleLarge)
+        var pick by remember { mutableStateOf(false) }
+        OutlinedButton(onClick = { pick = true }, modifier = Modifier.fillMaxWidth()) { Text("앱 고르고 직접 만들기") }
+        Hint(
+            "앱 실행 → 누르기 하나 → 완료로 된 뼈대를 만들고 편집 화면을 엽니다. 단계를 눌러 '앞에 단계 넣기'로 동작을 더합니다. " +
+                "단계 뒤의 화면은 처음엔 모르는 화면이고, 성공한 실행에서 그 화면을 배웁니다.",
+        )
+        if (pick) NewRecipeDialog(onDismiss = { pick = false }) { pkg, appName, label ->
+            pick = false
+            createRecipe(pkg, appName, label)
+        }
+    }
+
+    /** 실행할 수 있는 앱 (이 앱 빼고, 이름순) */
+    private fun launchableApps(): List<Pair<String, String>> {
+        val pm = packageManager
+        val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        return pm.queryIntentActivities(intent, 0)
+            .map { it.activityInfo.packageName to it.loadLabel(pm).toString() }
+            .filter { it.first != packageName }
+            .distinctBy { it.first }
+            .sortedBy { it.second }
+    }
+
+    @Composable
+    private fun NewRecipeDialog(onDismiss: () -> Unit, onCreate: (pkg: String, appName: String, label: String) -> Unit) {
+        val apps = remember { launchableApps() }
+        var query by remember { mutableStateOf("") }
+        var chosen by remember { mutableStateOf<Pair<String, String>?>(null) }
+        var label by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = onDismiss,
+            title = { Text(chosen?.let { "${it.second}: 처음 누를 것" } ?: "앱 고르기") },
+            text = {
+                val c = chosen
+                if (c == null) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth(), label = { Text("검색") }, singleLine = true)
+                        val shown = apps.filter { query.isBlank() || it.second.contains(query.trim(), ignoreCase = true) || it.first.contains(query.trim(), ignoreCase = true) }
+                        LazyColumn(Modifier.heightIn(max = 360.dp)) {
+                            items(shown, key = { it.first }) { app ->
+                                Text(app.second, Modifier.fillMaxWidth().clickable { chosen = app }.padding(vertical = 10.dp))
+                            }
+                        }
+                    }
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        OutlinedTextField(label, { label = it }, Modifier.fillMaxWidth(), label = { Text("누를 글자 (버튼·탭 이름)") }, singleLine = true)
+                        Hint("앱을 켠 뒤 처음 누를 글자입니다. 나중에 편집 화면에서 고치고 단계를 더할 수 있습니다.")
+                    }
+                }
+            },
+            confirmButton = {
+                val c = chosen
+                if (c != null) TextButton(enabled = label.isNotBlank(), onClick = { onCreate(c.first, c.second, label.trim()) }) { Text("만들기") }
+            },
+            dismissButton = { TextButton(onClick = { if (chosen != null) chosen = null else onDismiss() }) { Text(if (chosen != null) "뒤로" else "취소") } },
+        )
+    }
+
+    private fun createRecipe(pkg: String, appName: String, label: String) {
+        val id = "new_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val name = "새 레시피 ${SimpleDateFormat("MM-dd HH:mm", Locale.KOREA).format(Date())} ($appName)"
+        runCatching {
+            val m = MachineEdit.skeleton(id, name, pkg, appName, label)
+            RecipeRepository.save(this, id, MachineJson.write(m), backup = false)
+        }.fold(
+            onSuccess = {
+                SrLog.i(TAG, "녹화 없이 만듦: $id ($pkg, '$label')")
+                startActivity(MachineActivity.intent(this, id))
+            },
+            onFailure = {
+                SrLog.e(TAG, "새 레시피 만들기 실패", it)
+                toast("새 레시피를 만들지 못했습니다: ${it.message}")
+            },
+        )
     }
 
     @Composable

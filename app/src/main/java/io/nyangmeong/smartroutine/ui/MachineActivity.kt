@@ -282,7 +282,7 @@ class MachineActivity : ComponentActivity() {
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     when (sh) {
-                        is Sheet.T -> mm.transitions.firstOrNull { it.id == sh.id }?.let { TransitionSheet(mm, it) { sheet = null } }
+                        is Sheet.T -> mm.transitions.firstOrNull { it.id == sh.id }?.let { TransitionSheet(mm, it, close = { sheet = null }, openOther = { id -> sheet = Sheet.T(id) }) }
                         is Sheet.S -> mm.state(sh.path)?.let { StateSheet(mm, it, onRenamed = { p -> sheet = Sheet.S(p) }) }
                         Sheet.Settings -> SettingsSheet(mm) { sheet = null }
                     }
@@ -323,7 +323,7 @@ class MachineActivity : ComponentActivity() {
             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error,
         )
         MachineJson.check(mm).forEach { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
-        Hint("실행할 때 고를 길입니다. 오른쪽 칩을 누르면 바뀝니다(이동 → 할 일 → 미확인). 기본 경로의 '할 일'은 꼭 지나는 이정표이고, '이동'은 더 짧은 길이 있으면 건너뜁니다.")
+        Hint("실행할 때 고를 길입니다. 오른쪽 칩을 누르면 바뀝니다(이동 → 할 일 → 미확인). 기본 경로의 '할 일'은 꼭 지나는 이정표이고, '이동'은 더 짧은 길이 있으면 건너뜁니다. 단계를 누르면 고치거나 그 앞에 새 단계를 넣을 수 있습니다.")
         var n = 0
         route.lines.forEach { line ->
             if (!line.branch) n++
@@ -376,7 +376,7 @@ class MachineActivity : ComponentActivity() {
     }
 
     @Composable
-    private fun TransitionSheet(mm: Machine, t: Transition, close: () -> Unit) {
+    private fun TransitionSheet(mm: Machine, t: Transition, close: () -> Unit, openOther: (String) -> Unit) {
         // 누를 요소가 있는 동작 (누르기·길게 누르기)
         val target = (t.action as? Action.Tap)?.target ?: (t.action as? Action.LongPress)?.target
         var labels by remember(t) { mutableStateOf(target?.textAny?.joinToString(", ").orEmpty()) }
@@ -393,6 +393,7 @@ class MachineActivity : ComponentActivity() {
         var assume by remember(t) { mutableStateOf(t.assume) }
         var timeout by remember(t) { mutableStateOf((t.timeoutMs / 1000).toString()) }
         var confirmDel by remember { mutableStateOf(false) }
+        var addStep by remember { mutableStateOf(false) }
         Text("${t.id} · ${actionText(t)}", style = MaterialTheme.typography.titleLarge)
         Hint("${t.from.joinToString()} → ${t.to?.joinToString()?.ifEmpty { "화면 바뀜" } ?: "모름"} · ${t.route?.let { "기본 경로 ${it}번" } ?: "갈래"} · ${byText(t)}")
         t.extra["_note"]?.let { Hint("메모: $it") }
@@ -459,12 +460,80 @@ class MachineActivity : ComponentActivity() {
             }) { Text("저장") }
             OutlinedButton(onClick = { confirmDel = true }) { Text("지우기", color = MaterialTheme.colorScheme.error) }
         }
+        if (Machine.START !in t.from && Machine.ANY !in t.from) {
+            OutlinedButton(onClick = { addStep = true }, modifier = Modifier.fillMaxWidth()) { Text("이 단계 앞에 단계 넣기") }
+            Hint("누르기·글자 넣기 같은 동작을 이 단계 바로 앞에 넣습니다. 화면을 바꾸는 동작 뒤의 화면은 처음엔 모르는 화면으로 두고, 성공한 실행에서 그 화면을 배웁니다.")
+        }
+        if (addStep) AddStepDialog(onDismiss = { addStep = false }) { action ->
+            addStep = false
+            val (next, newId) = MachineEdit.insertBefore(mm, t.id, action)
+            if (apply(next, "$newId 넣음 (${t.id} 앞)")) openOther(newId)
+        }
         if (confirmDel) AlertDialog(
             onDismissRequest = { confirmDel = false },
             title = { Text("${t.id} 지우기") },
             text = { Text("이 전이를 지웁니다." + if (t.route != null) " 기본 경로 전이라 뒤 번호가 하나씩 당겨집니다." else "") },
             confirmButton = { TextButton(onClick = { confirmDel = false; if (apply(MachineEdit.deleteTransition(mm, t.id), "${t.id} 지움")) close() }) { Text("지우기", color = MaterialTheme.colorScheme.error) } },
             dismissButton = { TextButton(onClick = { confirmDel = false }) { Text("취소") } },
+        )
+    }
+
+    /** 단계 템플릿: 고른 동작을 만들어 돌려준다 */
+    private enum class StepKind(val label: String) {
+        TAP("누르기"), LONG("길게 누르기"), INPUT("글자 넣기"), DOWN("아래로 넘기기"), NEXT("옆으로 넘기기"),
+        BACK("뒤로"), WAIT("기다리기"), OPEN("링크 열기"),
+    }
+
+    @Composable
+    private fun AddStepDialog(onDismiss: () -> Unit, onAdd: (Action) -> Unit) {
+        var kind by remember { mutableStateOf(StepKind.TAP) }
+        var text by remember { mutableStateOf("") }
+        var enter by remember { mutableStateOf(false) }
+        var sec by remember { mutableStateOf("2") }
+        val needsText = kind in setOf(StepKind.TAP, StepKind.LONG, StepKind.INPUT, StepKind.OPEN)
+        AlertDialog(
+            onDismissRequest = onDismiss,
+            title = { Text("단계 넣기") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    StepKind.entries.chunked(3).forEach { row ->
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            row.forEach { k -> FilterChip(selected = kind == k, onClick = { kind = k }, label = { Text(k.label) }) }
+                        }
+                    }
+                    when (kind) {
+                        StepKind.TAP, StepKind.LONG -> OutlinedTextField(text, { text = it }, Modifier.fillMaxWidth(), label = { Text("누를 글자 (쉼표로 여러 개)") })
+                        StepKind.INPUT -> {
+                            OutlinedTextField(text, { text = it }, Modifier.fillMaxWidth(), label = { Text("넣을 글자") })
+                            Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(enter, { enter = it }); Text("넣은 뒤 완료·검색 키") }
+                            Hint("지금 입력 중인 칸, 없으면 화면의 첫 입력칸에 넣습니다. 칸을 먼저 누르는 단계가 필요할 수 있습니다.")
+                        }
+                        StepKind.WAIT -> OutlinedTextField(sec, { sec = it.filter(Char::isDigit) }, Modifier.fillMaxWidth(), label = { Text("기다릴 시간(초)") }, singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
+                        StepKind.OPEN -> OutlinedTextField(text, { text = it.trim() }, Modifier.fillMaxWidth(), label = { Text("링크") }, singleLine = true)
+                        StepKind.DOWN -> Hint("화면의 세로 목록을 한 번 아래로 넘깁니다.")
+                        StepKind.NEXT -> Hint("가로 목록(탭 페이지·카드 줄)을 다음으로 한 번 넘깁니다.")
+                        StepKind.BACK -> Hint("휴대폰 뒤로가기를 한 번 누릅니다.")
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(enabled = !needsText || text.isNotBlank(), onClick = {
+                    val labels = text.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+                    onAdd(
+                        when (kind) {
+                            StepKind.TAP -> Action.Tap(Selector(textAny = labels))
+                            StepKind.LONG -> Action.LongPress(Selector(textAny = labels))
+                            StepKind.INPUT -> Action.Input(text, null, enter)
+                            StepKind.DOWN -> Action.Scroll(Action.Scroll.Dir.DOWN)
+                            StepKind.NEXT -> Action.Scroll(Action.Scroll.Dir.NEXT)
+                            StepKind.BACK -> Action.Back
+                            StepKind.WAIT -> Action.Wait((sec.toLongOrNull() ?: 2).coerceIn(1, 600) * 1000)
+                            StepKind.OPEN -> Action.Open(text)
+                        },
+                    )
+                }) { Text("넣기") }
+            },
+            dismissButton = { TextButton(onClick = onDismiss) { Text("취소") } },
         )
     }
 

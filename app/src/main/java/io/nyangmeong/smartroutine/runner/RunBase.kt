@@ -138,8 +138,13 @@ internal abstract class RunBase(
     }
 
     /** [pkg] 앱이 앞으로 올 때까지 기다린다 (앱 실행·링크 열기 뒤) */
-    protected suspend fun awaitForeground(pkg: String, timeoutMs: Long, label: String) {
+    /**
+     * [pkg]가 앞에 올 때까지 기다린다. [retry]가 있으면 [RETRY_LAUNCH_MS] 안에 안 오면 한 번 다시 부른다:
+     * 직전 앱이 화면 속 화면(PiP)으로 들어가는 중에 보낸 실행 요청은 시스템이 버리기도 한다
+     */
+    protected suspend fun awaitForeground(pkg: String, timeoutMs: Long, label: String, retry: (suspend () -> Unit)? = null) {
         var deadline = System.currentTimeMillis() + timeoutMs
+        var retryAt = if (retry != null) System.currentTimeMillis() + RETRY_LAUNCH_MS else Long.MAX_VALUE
         while (true) {
             deadline += waitIfPaused()
             val snap = ScreenReader.snapshot(service)
@@ -150,6 +155,11 @@ internal abstract class RunBase(
             }
             if (System.currentTimeMillis() > deadline) {
                 throw StepFailed("$label: ${timeoutMs}ms 안에 앱이 앞으로 오지 않음 (현재 화면: $fg)")
+            }
+            if (System.currentTimeMillis() > retryAt) {
+                retryAt = Long.MAX_VALUE
+                note("$label: ${RETRY_LAUNCH_MS / 1000}초 안에 앱이 안 와서 다시 요청 (현재 화면: $fg)")
+                retry?.invoke()
             }
             delay(POLL_MS)
         }
@@ -303,6 +313,7 @@ internal abstract class RunBase(
     companion object {
         const val TAG = "Runner"
         const val POLL_MS = 300L
+        const val RETRY_LAUNCH_MS = 4_000L
         private const val MAX_SCROLLS = 12
         private const val LEAVE_GRACE_MS = 2_000L
 

@@ -67,6 +67,65 @@ object MachineEdit {
 
     fun setEffect(m: Machine, id: String, e: Effect): Machine = m.copy(transitions = m.transitions.map { if (it.id == id) it.copy(effect = e) else it })
 
+    /** 화면을 바꾸지 않는 동작: 넣어도 같은 상태에 머문다 (글자 넣기·넘기기·기다리기) */
+    fun staysOnScreen(a: Action) = a is Action.Input || a is Action.Scroll || a is Action.Wait
+
+    /**
+     * 템플릿으로 만든 동작을 전이 [beforeId] 앞에 넣는다 (사용자 전이). 넣은 전이의 id와 함께 돌려준다.
+     * - 화면을 바꾸지 않는 동작([staysOnScreen])은 그 전이의 출발 상태에서 출발 상태로.
+     * - 화면을 바꾸는 동작은 도착을 아직 모르므로 **새 진행 상태**(조건 없음)로 가고, [beforeId]는 그 새 상태에서 출발한다.
+     *   진행 상태는 실행 때 화면 확인 없이 지나가고, 확실한 성공에서 그때 본 화면을 배운다 ([Learner.learnProgress]).
+     * 기본 경로 전이 앞이면 같은 번호를 받고 뒤 번호가 하나씩 밀린다
+     */
+    fun insertBefore(m: Machine, beforeId: String, action: Action): Pair<Machine, String> {
+        val q = m.transitions.firstOrNull { it.id == beforeId } ?: error("전이 '$beforeId' 없음")
+        require(Machine.START !in q.from && Machine.ANY !in q.from) { "앱 실행 앞에는 넣을 수 없음" }
+        val id = nextId(m)
+        val stays = staysOnScreen(action)
+        var states = m.states
+        val to: List<String>
+        if (stays) {
+            to = q.from
+        } else {
+            var name = "새 화면"
+            var k = 2
+            while (m.allStates.any { it.path == name }) name = "새 화면 ${k++}"
+            states = states + MState(name = name, path = name, conds = StateConds())
+            to = listOf(name)
+        }
+        val n = Transition(id = id, from = q.from, action = action, to = to, route = q.route, by = By.USER)
+        val ts = m.transitions.flatMap { t ->
+            val shifted = if (q.route != null && t.route != null && t.route >= q.route) t.copy(route = t.route + 1) else t
+            val moved = if (t.id == q.id && !stays) shifted.copy(from = to) else shifted
+            if (t.id == q.id) listOf(n, moved) else listOf(moved)
+        }
+        return m.copy(states = states, transitions = ts) to id
+    }
+
+    /** 다음 전이 id (t + 가장 큰 번호 + 1) */
+    fun nextId(m: Machine): String =
+        "t" + ((m.transitions.mapNotNull { it.id.removePrefix("t").toIntOrNull() }.maxOrNull() ?: 0) + 1)
+
+    /**
+     * 녹화 없이 만드는 새 레시피: 앱 실행 → 앱 화면(진행 상태)에서 [label] 누르기 → 완료(조건 없는 끝, 추정 성공).
+     * 그 뒤 편집 화면에서 누를 글자를 고치고 [insertBefore]로 단계를 넣는다
+     */
+    fun skeleton(id: String, name: String, pkg: String, appName: String, label: String): Machine {
+        val app = appName.replace('/', '／').ifBlank { "앱" }
+        return Machine(
+            id = id, name = name, goal = "$appName 에서 '$label' 누르기", app = pkg, ai = null, notify = NotifyTexts(), judge = null,
+            limits = emptyMap(),
+            states = listOf(
+                MState(name = app, path = app, conds = StateConds()),
+                MState(name = "완료", path = "완료", conds = StateConds(), final = FinalKind.SUCCESS),
+            ),
+            transitions = listOf(
+                Transition(id = "t1", from = listOf(Machine.START), action = Action.Launch(pkg), to = listOf(app), route = 1),
+                Transition(id = "t2", from = listOf(app), action = Action.Tap(Selector(textAny = listOf(label))), to = listOf("완료"), route = 2),
+            ),
+        )
+    }
+
     /** 기본 경로 전이를 지우면 뒤 번호를 당긴다 */
     fun deleteTransition(m: Machine, id: String): Machine {
         val gone = m.transitions.firstOrNull { it.id == id } ?: return m

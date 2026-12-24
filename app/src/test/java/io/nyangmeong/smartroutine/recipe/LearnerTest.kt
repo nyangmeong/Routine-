@@ -155,4 +155,28 @@ class LearnerTest {
         assertEquals(kid.path, (Recognizer(r.machine, "g").recognize(ad, listOf("스토어")) as Recognizer.Result.Known).state.path)
         assertEquals("스토어", (Recognizer(r.machine, "g").recognize(main, listOf("스토어")) as Recognizer.Result.Known).state.path)
     }
+
+    @Test fun `모르는 화면(진행 상태) 배우기 - 구조 조건과 처음 특징, 조건 없는 끝은 특징만`() {
+        val base = MachineEdit.skeleton("n", "새", app, "앱", "시작")
+        val (m1, _) = MachineEdit.insertBefore(base, "t2", Action.Tap(Selector(textAny = listOf("메뉴"))))
+        val view = ScreenView(app, act, false, "설정", listOf("홈"), listOf(ScreenView.Item("시작", "", "", "Button", true, 0)))
+        val m2 = Learner.learnProgress(m1, "새 화면", view, "n")
+        val s = m2.state("새 화면")!!
+        assertEquals(act, s.conds.activity)
+        assertEquals("설정", s.conds.heading)
+        assertEquals(listOf("홈"), s.conds.selected)
+        assertNull("앱은 레시피 앱과 같으면 안 적음", s.conds.app)
+        assertNotNull(s.sig)
+        assertTrue(!s.isProgress)
+        // 이미 조건이 있으면 그대로
+        assertEquals(m2, Learner.learnProgress(m2, "새 화면", v("다른 것"), "n"))
+        // 조건 없는 끝 상태: 조건은 그대로 비우고 끝 화면 특징만
+        val m3 = Learner.learnProgress(m2, "완료", view, "n")
+        val end = m3.state("완료")!!
+        assertTrue(end.conds.isEmpty())
+        assertNotNull(end.sig)
+        assertTrue(end.isBareFinal)
+        // 파일로 쓰고 다시 읽힘
+        MachineJson.parse(MachineJson.write(m3), "n")
+    }
 }

@@ -2,6 +2,7 @@ package io.nyangmeong.smartroutine.recipe
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -66,5 +67,38 @@ class MachineEditTest {
             mapOf("t6" to 1), emptyMap(), "2026-12-20",
         )
         assertEquals(listOf("t5"), MachineEdit.unused(m, "2026-12-23").map { it.id })
+    }
+
+    @Test fun `앞에 단계 넣기 - 화면을 바꾸는 동작은 새 진행 상태로, 뒤 전이는 거기서 출발, 번호는 밀림`() {
+        val base = MachineEdit.skeleton("n", "새", "p", "앱", "시작")
+        assertTrue(MachineJson.check(base).toString(), MachineJson.check(base).isEmpty())
+        assertTrue(MachineEdit.route(base).reachesEnd)
+        val (m, id) = MachineEdit.insertBefore(base, "t2", Action.Tap(Selector(textAny = listOf("메뉴"))))
+        assertEquals("t3", id)
+        val n = m.transitions.first { it.id == "t3" }
+        assertEquals(listOf("앱"), n.from)
+        assertEquals(listOf("새 화면"), n.to)
+        assertEquals(2, n.route)
+        assertEquals(listOf("새 화면"), m.transitions.first { it.id == "t2" }.from)
+        assertEquals(3, m.transitions.first { it.id == "t2" }.route)
+        assertTrue(m.state("새 화면")!!.isProgress)
+        assertEquals(listOf("t1", "t3", "t2"), MachineEdit.route(m).lines.filter { !it.branch }.map { it.t.id })
+        assertEquals(listOf("t3", "t2"), Planner(m).milestones.map { it.id })
+        // 파일로 쓰고 다시 읽혀야 한다
+        val back = MachineJson.parse(MachineJson.write(m), "n")
+        assertEquals(m.transitions.map { it.id to it.route }, back.transitions.map { it.id to it.route })
+        // 같은 화면에 머무는 동작(글자 넣기)은 새 상태 없이, 두 번째 새 화면은 이름이 겹치지 않게
+        val (m2, id2) = MachineEdit.insertBefore(m, "t2", Action.Input("abc", null, true))
+        val inp = m2.transitions.first { it.id == id2 }
+        assertEquals(listOf("새 화면"), inp.from)
+        assertEquals(listOf("새 화면"), inp.to)
+        assertEquals(m.allStates.size, m2.allStates.size)
+        val (m3, _) = MachineEdit.insertBefore(m2, "t2", Action.Back)
+        assertNotNull(m3.state("새 화면 2"))
+    }
+
+    @Test fun `앱 실행 앞에는 못 넣음`() {
+        val base = MachineEdit.skeleton("n", "새", "p", "앱", "시작")
+        assertTrue(runCatching { MachineEdit.insertBefore(base, "t1", Action.Back) }.isFailure)
     }
 }

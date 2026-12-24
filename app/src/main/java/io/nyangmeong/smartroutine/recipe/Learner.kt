@@ -213,6 +213,37 @@ object Learner {
         return m.copy(states = states) to path
     }
 
+    /**
+     * 진행 상태(조건도 sig도 없음: 편집 화면 템플릿으로 넣은 단계 뒤 화면)를 실행 때 본 화면 [v]로 채운다.
+     * 녹화가 상태를 만드는 것과 같이: 조상에 없는 구조(액티비티·제목·탭·팝업·다른 앱)와 처음 sig.
+     * 그 뒤로는 확실한 방문마다 sig를 세어 필수만 남는다. 조건 없는 끝 상태(`완료`)는 끝 화면 sig만 (화면 비교용).
+     * 바꿀 것이 없으면 그대로
+     */
+    fun learnProgress(m: Machine, path: String, v: ScreenView, salt: String): Machine {
+        val s = m.state(path) ?: return m
+        if (!s.conds.isEmpty() || s.sig != null) return m
+        val lineage = generateSequence(s.parentPath?.let(m::state)) { p -> p.parentPath?.let(m::state) }.toList()
+        val parentFeats = lineage.flatMap { p -> p.sig?.f?.keys.orEmpty() + (p.conds.selected + listOfNotNull(p.conds.heading)).map { "t:$it" } }.toSet()
+        val feats = SigFeatures.of(v, salt).filter { it !in parentFeats }
+        val filled = if (s.final != null) {
+            if (feats.isEmpty()) return m
+            s.copy(sig = Sig.first(feats))
+        } else {
+            val app = lineage.firstNotNullOfOrNull { it.conds.app } ?: m.app
+            val conds = StateConds(
+                app = v.pkg.takeIf { it != app },
+                activity = v.activity.takeIf { a -> a != null && lineage.none { it.conds.activity != null } },
+                heading = v.heading.takeIf { h -> h != null && lineage.none { it.conds.heading != null } },
+                selected = v.selected.takeIf { lineage.none { it.conds.selected.isNotEmpty() } }.orEmpty(),
+                popup = true.takeIf { v.popup && lineage.none { it.conds.popup == true } },
+            )
+            if (conds.isEmpty() && feats.isEmpty()) return m
+            s.copy(conds = conds, sig = feats.takeIf { it.isNotEmpty() }?.let { Sig.first(it) })
+        }
+        fun put(list: List<MState>): List<MState> = list.map { if (it.path == path) filled else it.copy(children = put(it.children)) }
+        return m.copy(states = put(m.states))
+    }
+
     private fun insert(s: MState, parentPath: String, child: MState): MState =
         if (s.path == parentPath) s.copy(children = s.children + child)
         else if (parentPath.startsWith(s.path + "/")) s.copy(children = s.children.map { insert(it, parentPath, child) })

@@ -120,6 +120,8 @@ internal class MachineExecution(
         note("── [${t.id}] ${describe(t)}  (${name(current)} → ${t.to?.joinToString { name(it) } ?: "모름"}, $head)")
         val before = snapshot()
         switchedTo = null
+        learnHere = m.state(current)?.let { it.isProgress && it.final == null } == true
+        foundView = null
         if (!act(t)) {
             switchedTo?.let { s ->
                 // 이 전이의 요소는 가려져 있었다: 그 자식 상태에서는 다시 쓰지 않고, 자식의 전이(광고 닫기 등)부터
@@ -134,11 +136,21 @@ internal class MachineExecution(
             fails[t.id] = (fails[t.id] ?: 0) + 1
             return
         }
+        // 진행 상태(템플릿으로 넣은 단계 뒤의 모르는 화면)에서 다음 동작이 됐으면 그 화면이 그 상태다: 성공하면 배운다
+        // 요소를 기다려 찾은 뒤의 화면이 더 정확하다 (전이 직후의 화면은 아직 덜 그려졌을 수 있음)
+        if (learnHere) progressViews[current] = ScreenView.of(foundView ?: before)
         for (x in t.then) then(x)
         delay(t.settleMs)
         if (milestone) passed++
         arrive(t, before)
     }
+
+    /** 진행 상태에서 다음 동작을 한 화면 (성공하면 [Learner.learnProgress]로 그 상태의 조건·특징이 됨) */
+    private val progressViews = LinkedHashMap<String, ScreenView>()
+
+    /** [act]가 요소를 찾은 순간의 화면 (진행 상태를 배울 때 씀) */
+    private var foundView: ScreenSnapshot? = null
+    private var learnHere = false
 
     /** 요소를 기다리다 화면이 바뀐 자식 상태 ([interruptFind]). [step]이 실패로 치지 않고 거기서 다시 고른다 */
     private var switchedTo: String? = null
@@ -172,6 +184,7 @@ internal class MachineExecution(
                 if (t.tryEach) return tryEach(t, a.target)
                 val el = findFor(t, a.target) ?: return false
                 note("찾음: ${el.toLine()}")
+                if (learnHere) foundView = snapshot()
                 if (!service.tap(el)) {
                     note("[${t.id}] 누르기 실패")
                     return false
@@ -180,6 +193,7 @@ internal class MachineExecution(
             is Action.LongPress -> {
                 val el = findFor(t, a.target) ?: return false
                 note("찾음: ${el.toLine()}")
+                if (learnHere) foundView = snapshot()
                 if (!service.longPress(el)) {
                     note("[${t.id}] 길게 누르기 실패")
                     return false
@@ -191,6 +205,7 @@ internal class MachineExecution(
                     return false
                 }
                 note("입력칸: ${el.toLine()}")
+                if (learnHere) foundView = snapshot()
                 if (!service.setText(el, a.text, a.enter)) {
                     note("[${t.id}] 글자 넣기 실패 (이 입력칸은 접근성으로 글자를 받지 않음)")
                     return false
@@ -208,8 +223,15 @@ internal class MachineExecution(
                 }
             }
             is Action.Launch -> {
-                service.launchApp(a.packageName, a.fresh).onFailure { throw StepFailed("앱 실행 실패 (${a.packageName}): ${it.message}") }
-                awaitForeground(a.packageName, maxOf(t.timeoutMs, LAUNCH_MS), "앱 실행: ${a.packageName}")
+                val launch = suspend {
+                    if (service.expandPip(a.packageName)) {
+                        note("${a.packageName}이(가) 화면 속 화면(PiP)으로 떠 있어 펼친 뒤 실행")
+                        delay(1_000)
+                    }
+                    service.launchApp(a.packageName, a.fresh).onFailure { throw StepFailed("앱 실행 실패 (${a.packageName}): ${it.message}") }
+                }
+                launch()
+                awaitForeground(a.packageName, maxOf(t.timeoutMs, LAUNCH_MS), "앱 실행: ${a.packageName}") { launch() }
             }
             is Action.Open -> {
                 val pkg = service.openUrl(a.url, a.packageName).getOrElse { throw StepFailed("링크 열기 실패: ${it.message}") }
@@ -920,6 +942,20 @@ internal class MachineExecution(
         }
         mm = Learner.stats(mm, uses, fails, SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date()), skipped)
         mm = Learner.sigs(mm, visits)
+        // 템플릿으로 넣은 단계 뒤의 모르는 화면, 확인 글자 없는 끝(`완료`): 이번에 본 화면으로 채운다 (녹화가 상태를 만드는 것과 같이).
+        // 추정 성공이어도: 진행 상태 화면은 다음 동작의 요소를 찾은 화면이고, 끝 화면은 사람이 정한 길의 끝이다
+        val learnedStates = mutableListOf<String>()
+        for ((path, v) in progressViews) {
+            val next = Learner.learnProgress(mm, path, v, m.id)
+            if (next != mm) learnedStates += path
+            mm = next
+        }
+        m.state(current)?.takeIf { it.isBareFinal && it.sig == null }?.let { end ->
+            val next = Learner.learnProgress(mm, end.path, ScreenView.of(snapshot()), m.id)
+            if (next != mm) learnedStates += end.path
+            mm = next
+        }
+        if (learnedStates.isNotEmpty()) note("모르던 화면을 배움: " + learnedStates.joinToString { name(it) })
         // 차례로 누르기 지도: 같은 찾기 조건의 전이마다
         if (eachMaps.isNotEmpty()) mm = mm.copy(transitions = mm.transitions.map { t ->
             val map = (t.action as? Action.Tap)?.target?.takeIf { t.tryEach }?.let { eachMaps[it.resourceId ?: it.toString()] }
@@ -952,7 +988,7 @@ internal class MachineExecution(
         }
         RecipeRepository.saveMachine(file, mm).fold(
             onSuccess = {
-                note("레시피에 저장 (사용 기록" + (if (learnedPath) ", AI가 찾은 길" else "") + (if (visits.isNotEmpty()) ", 화면 특징" else "") + ")")
+                note("레시피에 저장 (사용 기록" + (if (learnedPath) ", AI가 찾은 길" else "") + (if (visits.isNotEmpty() || learnedStates.isNotEmpty()) ", 화면 특징" else "") + ")")
                 if (learnedPath) Notifier.info(service.applicationContext, "레시피를 고쳤습니다: ${m.name}", changes.joinToString("\n"))
             },
             onFailure = {

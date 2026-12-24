@@ -307,6 +307,20 @@ class RoutineAccessibilityService : AccessibilityService() {
     fun home(): Boolean = performGlobalAction(GLOBAL_ACTION_HOME).also { SrLog.d(TAG, "home → $it") }
 
     /** 앱 실행. 설치 안 됐거나 실행 화면이 없으면 이유를 담아 실패를 돌려준다. */
+    /**
+     * [packageName]가 화면 속 화면(PiP) 창으로 떠 있으면 전체 화면으로 펼친다. 펼칠 창이 있어 요청했으면 true.
+     * PiP 창(동영상 앱이 다른 화면이 앞에 오면 스스로 들어감)은 실행 요청으로는 앞으로 오지 않는다
+     */
+    fun expandPip(packageName: String): Boolean {
+        val pip = windows.firstOrNull { w ->
+            w.isInPictureInPictureMode && w.root?.packageName?.toString().let { it == null || it == packageName }
+        } ?: return false
+        val root = pip.root
+        val ok = root?.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_EXPAND.id) == true
+        SrLog.i(TAG, "expandPip: $packageName PiP 창 펼치기 → $ok (root=${root?.packageName}, actions=${root?.actionList?.map { it.id }})")
+        return ok
+    }
+
     fun launchApp(packageName: String, fresh: Boolean = true): Result<Unit> {
         val intent = packageManager.getLaunchIntentForPackage(packageName)
             ?: return Result.failure(IllegalStateException("앱이 설치되어 있지 않거나 실행할 수 없음: $packageName"))

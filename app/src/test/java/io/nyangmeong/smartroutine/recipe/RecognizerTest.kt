@@ -9,7 +9,7 @@ import org.junit.Test
 import java.io.File
 
 /**
- * 상태 인식 (명세 3.3, 3.8).
+ * 상태 인식.
  * 화면 파일(src/test/resources/screens)은 2026-12-23 S25 덤프에서 만들었다: 누를 수 있는 짧은 이름만 그대로,
  * 나머지 글자는 가린 이름(같은 글자 = 같은 이름)이라 개인 내용이 없다 (QA.md V1·X)
  */

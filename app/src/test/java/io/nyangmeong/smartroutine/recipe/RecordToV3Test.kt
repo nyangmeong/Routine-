@@ -11,7 +11,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** 녹화 → v3 (명세 10장) */
+/** 녹화 → v3 */
 class RecordToV3Test {
     private fun tap(label: String) = Act.Tap(Selector(textAny = listOf(label)), false, null)
     private fun s(name: String) = Screen(screen(name), name)

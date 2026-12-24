@@ -31,7 +31,7 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * 녹화 모드: 사용자가 직접 한 번 하면 그대로 레시피를 만든다. 저장은 v3 상태 머신 ([RecordToV3], 명세 10장).
+ * 녹화 모드: 사용자가 직접 한 번 하면 그대로 레시피를 만든다. 저장은 v3 상태 머신 ([RecordToV3]).
  *
  * - 앱이 앞으로 오면 → launch 전이
  * - 무언가를 누르면(TYPE_VIEW_CLICKED) → 누른 요소의 글자/설명/id로 tap 전이. 누르기 직전 화면이 출발 상태, 다음 동작 직전 화면이 도착 상태.

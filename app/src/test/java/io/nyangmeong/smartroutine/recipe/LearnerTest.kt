@@ -6,7 +6,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** 배우기 (명세 5.5): 고리 지우기, 새 상태, 새 갈래, 이정표 글자 바뀜, 사용 기록, 특징 세기 */
+/** 배우기: 고리 지우기, 새 상태, 새 갈래, 이정표 글자 바뀜, 사용 기록, 특징 세기 */
 class LearnerTest {
     private val app = "yt"
     private val act = "yt.Main"

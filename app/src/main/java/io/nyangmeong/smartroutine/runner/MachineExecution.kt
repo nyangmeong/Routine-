@@ -33,13 +33,13 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * 상태 머신(v3) 실행 (명세 5.1, AI는 5.4, 배우기는 5.5).
+ * 상태 머신(v3) 실행.
  *
  * 한 바퀴: 지금 상태 → [Planner]가 고른 전이 하나 실행 → then·settleMs → `to`가 인식될 때까지 기다림.
  * - 진행 상태(조건 없음)는 화면으로 알 수 없어, 다음에 누를 요소가 보이거나 갈 곳이 그것뿐이면 들어간 것으로 본다
  * - 요소를 못 찾은 전이는 그 상태에서 빼고 다시 고른다. 같은 전이 [Machine.limit] sameTransition번 넘으면 어디서든 뺀다
- * - 모르는 상태이거나 길이 없으면 `@any` 전이, 그다음 AI (명세 5.4): AI는 상태 머신이 이어받을 수 있는 상태에 오면 멈춘다
- * - 성공하면 배운다 (명세 5.5): AI가 찾은 길, 전이 사용 기록, 화면 특징. v3 파일일 때만 저장
+ * - 모르는 상태이거나 길이 없으면 `@any` 전이, 그다음 AI: AI는 상태 머신이 이어받을 수 있는 상태에 오면 멈춘다
+ * - 성공하면 배운다: AI가 찾은 길, 전이 사용 기록, 화면 특징. v3 파일일 때만 저장
  */
 internal class MachineExecution(
     service: RoutineAccessibilityService,
@@ -58,7 +58,7 @@ internal class MachineExecution(
     private val exclude = HashSet<String>()
     private val failedAt = HashSet<Pair<String, String>>()
 
-    /** 끝 상태를 못 봤지만 반응으로 추정한 성공 (명세 3.6) */
+    /** 끝 상태를 못 봤지만 반응으로 추정한 성공 */
     private var assumed: String? = null
 
     private val fails = HashMap<String, Int>()
@@ -450,7 +450,7 @@ internal class MachineExecution(
     }
 
     /**
-     * 도착 확인 (명세 5.1). `to`의 상태가 인식되면 그 상태로.
+     * 도착 확인. `to`의 상태가 인식되면 그 상태로.
      * - 진행 상태: 그 상태에서 다음에 누를 요소가 보이거나, `to`가 진행 상태뿐이면 들어간 것으로
      * - 끝 상태로 가는 `assume` 전이: 끝 상태를 못 봐도 화면이 반응했으면 추정 성공
      * - 예상 밖의 아는 상태(출발 상태가 아님)면 기록하고 그 상태에서 계속
@@ -604,7 +604,7 @@ internal class MachineExecution(
     private val revealed = HashSet<String>()
 
     /**
-     * 아는 상태에서 길이 없을 때, AI 전에: 화면을 아래로 넘기며 그 상태의 자식 상태(`seen` 요소)가 나오는지 본다 (명세 5.1).
+     * 아는 상태에서 길이 없을 때, AI 전에: 화면을 아래로 넘기며 그 상태의 자식 상태(`seen` 요소)가 나오는지 본다.
      * 긴 웹 페이지처럼 자식을 가르는 버튼이 첫 화면 아래에 있으면 인식은 넘기지 않으므로 부모로만 알아본다
      * (갤스 출석 페이지의 '출석체크하기'). 자식이 인식되면 거기서 다시 길을 고른다
      */
@@ -658,7 +658,7 @@ internal class MachineExecution(
         return false
     }
 
-    /** 모르는 상태에서 `@any` 전이 (명세 4.3): 누를 요소가 지금 보이는 것 하나 */
+    /** 모르는 상태에서 `@any` 전이: 누를 요소가 지금 보이는 것 하나 */
     private suspend fun tryAny(): Boolean {
         val snap = ScreenReader.snapshot(service)
         val t = m.transitions.firstOrNull { t ->
@@ -739,7 +739,7 @@ internal class MachineExecution(
         is Action.Drag -> "'${label(a.from)}'을(를) '${label(a.to)}'(으)로 끌기"
     }
 
-    // ── AI (명세 5.4) ──
+    // ── AI ──
 
     private var lastAiFail: String? = null
 
@@ -786,7 +786,7 @@ internal class MachineExecution(
         var reachedFinal: String? = null
         handoff = null
         val ms = planner.milestones.getOrNull(passed)?.takeIf { (it.id to current) in failedAt }
-        // 끝을 확인할 글자가 없는 레시피(조건 없는 끝 상태)는 AI가 "다 됐다"고 판단해 끝낼 수 있다 (명세 3.6 AI 판단)
+        // 끝을 확인할 글자가 없는 레시피(조건 없는 끝 상태)는 AI가 "다 됐다"고 판단해 끝낼 수 있다
         val bare = m.allStates.firstOrNull { it.final == FinalKind.SUCCESS && it.isBareFinal }
         val ctx = GoalContext(
             service = service,
@@ -869,7 +869,7 @@ internal class MachineExecution(
     /** AI가 출발 상태로 돌아왔는데 화면이 크게 바뀌어(가린 것을 치움) 거기서 실패한 전이를 다시 해 볼 때 */
     private var retryStart = false
 
-    /** AI가 본 화면에서 상태 머신이 이어받을 수 있으면 그 이유 (명세 5.4) */
+    /** AI가 본 화면에서 상태 머신이 이어받을 수 있으면 그 이유 */
     private fun takeoverAt(snap: ScreenSnapshot, moved: Boolean, start: String, startView: ScreenView): String? {
         val view = ScreenView.of(snap)
         val k = rec.recognize(view, finals = false) as? Recognizer.Result.Known ?: return null
@@ -914,7 +914,7 @@ internal class MachineExecution(
         return SeenScreen(state, v, ScreenPrint.of(snap).name)
     }
 
-    // ── 배우기 (명세 5.5) ──
+    // ── 배우기 ──
 
     /** 확실한 방문: 예상한 도착 상태가 인식됨. sig가 있는 상태만 센다 */
     private fun visit(s: MState, snap: ScreenSnapshot) {

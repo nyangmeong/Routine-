@@ -6,7 +6,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
 
-/** 레시피(상태 머신) 읽기·쓰기·검사 (docs/RECIPE_SPEC.md) */
+/** 레시피(상태 머신) 읽기·쓰기·검사 */
 class MachineTest {
     private val store = Examples.STORE
 

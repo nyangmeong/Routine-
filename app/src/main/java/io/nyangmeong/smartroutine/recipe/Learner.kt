@@ -12,7 +12,7 @@ data class SeenScreen(val state: String?, val view: ScreenView, val name: String
 data class TraceStep(val from: SeenScreen, val action: String, val to: SeenScreen)
 
 /**
- * 성공한 실행에서 배우기 (명세 5.5). 레시피 파일을 쓰지 않는 순수 계산이라 단위 테스트한다.
+ * 성공한 실행에서 배우기. 레시피 파일을 쓰지 않는 순수 계산이라 단위 테스트한다.
  * - [learnPath]: AI가 지나간 길 → 고리 지우기 → 새 상태(구조 + sig) → 새 갈래 전이(`by: ai`). 이정표 글자 바뀜은 그 이정표에 글자를 더함
  * - [stats]: 전이 사용·실패 기록
  * - [sigs]: 확실한 방문마다 화면 특징 세기
@@ -253,7 +253,7 @@ object Learner {
     fun appOf(m: Machine, s: MState): String? =
         generateSequence(s) { it.parentPath?.let(m::state) }.firstNotNullOfOrNull { it.conds.app } ?: m.app
 
-    /** 전이 사용 기록 (명세 4.1 `stats`). [skipped]: 그 화면이 안 나와 건너뛴 이정표 */
+    /** 전이 사용 기록. [skipped]: 그 화면이 안 나와 건너뛴 이정표 */
     fun stats(m: Machine, used: Map<String, Int>, failed: Map<String, Int>, date: String, skipped: Collection<String> = emptyList()): Machine =
         m.copy(transitions = m.transitions.map { t ->
             val u = used[t.id] ?: 0
@@ -265,7 +265,7 @@ object Learner {
             }
         })
 
-    /** 확실한 방문마다 특징 세기 (명세 3.8). sig가 있는 상태만 (사람이 쓴 상태에 해시를 넣지 않는다) */
+    /** 확실한 방문마다 특징 세기. sig가 있는 상태만 (사람이 쓴 상태에 해시를 넣지 않는다) */
     fun sigs(m: Machine, visits: Map<String, List<Collection<String>>>): Machine {
         if (visits.isEmpty()) return m
         fun upd(s: MState): MState {

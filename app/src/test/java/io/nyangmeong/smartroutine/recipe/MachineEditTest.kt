@@ -7,7 +7,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** v3 편집 (명세 11장) */
+/** v3 편집 */
 class MachineEditTest {
     private val g = MachineJson.parse(Examples.galaxyV3, "test")
 

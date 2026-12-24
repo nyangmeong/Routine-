@@ -1,7 +1,7 @@
 package io.nyangmeong.smartroutine.recipe
 
 /**
- * 길 고르기 (명세 4.4).
+ * 길 고르기.
  * 이정표(기본 경로에 있고 효과가 `none`이 아닌 전이)를 `route` 순서대로 지난다.
  * 지금 목표 = 다음 이정표의 출발 상태, 다 지났으면 끝 상태. 목표까지는 (모르는 효과 수, 갈래의 효과 있는 전이 수, 길이) 순으로 가장 좋은 길.
  * 길의 첫 전이 하나만 돌려준다: 실행기는 그것을 실행하고 다시 인식한 뒤 또 묻는다.
@@ -16,7 +16,7 @@ class Planner(val m: Machine) {
         /** 끝 상태에 있음 */
         data class Finished(val state: MState) : Next
 
-        /** 목표로 가는 길이 없음 → `@any` 전이, 그다음 AI (명세 5.4) */
+        /** 목표로 가는 길이 없음 → `@any` 전이, 그다음 AI */
         data class NoPath(val goal: Set<String>) : Next
     }
 

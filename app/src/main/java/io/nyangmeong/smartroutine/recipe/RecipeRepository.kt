@@ -132,7 +132,7 @@ object RecipeRepository {
         return null
     }
 
-    /** 실행이 배운 것을 v3 파일에 쓴다 (백업 없음: 명세 5.5 사용 기록과 같은 기준) */
+    /** 실행이 배운 것을 레시피 파일에 쓴다 (백업 없음: 단계 구성이 아니라 기록이라서) */
     fun saveMachine(file: File, m: Machine): Result<Unit> = runCatching {
         val text = MachineJson.write(m)
         MachineJson.parse(text, file.name) // 다시 읽히는지 확인하고 쓴다

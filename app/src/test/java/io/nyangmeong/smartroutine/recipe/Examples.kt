@@ -4,7 +4,7 @@ package io.nyangmeong.smartroutine.recipe
 object Examples {
     const val STORE = "com.sec.android.app.samsungapps"
 
-    /** 명세 6.1의 갤스 예 */
+    /** 갤럭시 스토어 출석 예 */
     val galaxyV3 = """
         {
           "format": 3, "id": "g", "name": "갤럭시 스토어 출석", "app": "$STORE",

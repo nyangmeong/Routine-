@@ -4,7 +4,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * 레시피 v3 = 상태 머신 (명세: docs/RECIPE_SPEC.md).
+ * 레시피 v3 = 상태 머신.
  * 상태 = 화면(트리, 팝업은 자식), 전이 = 출발 상태에서 동작 하나 → 도착 상태.
  * 파일 형식은 [MachineJson].
  */
@@ -16,7 +16,7 @@ data class Machine(
     val app: String?,
     val ai: AiMode?,
     val notify: NotifyTexts,
-    /** "ai"면 끝 상태 증거가 없을 때 AI에게 전후 화면을 보여 판단 (명세 3.6) */
+    /** "ai"면 끝 상태 증거가 없을 때 AI에게 전후 화면을 보여 판단 */
     val judge: String?,
     val limits: Map<String, Long>,
     val states: List<MState>,
@@ -33,10 +33,10 @@ data class Machine(
 
     fun state(path: String): MState? = byPath[path]
 
-    /** 제한값 (명세 7장). 레시피 `limits`에 없으면 기본값 */
+    /** 제한값. 레시피 `limits`에 없으면 기본값 */
     fun limit(key: String): Long = limits[key] ?: DEFAULT_LIMITS[key] ?: error("모르는 제한값 $key")
 
-    /** 전이의 효과. 적혀 있지 않으면 자동 판정 (명세 4.5) */
+    /** 전이의 효과. 적혀 있지 않으면 자동 판정 */
     fun effectOf(t: Transition): Effect = t.effect ?: Effects.auto(this, t)
 
     companion object {
@@ -49,12 +49,12 @@ data class Machine(
             "aiTaps" to 12L, "aiAsks" to 24L, "aiMs" to 240_000L, "recognizeMs" to 600L,
         )
 
-        /** [path]가 [base] 자신이거나 그 아래 상태인지 (자식은 부모 상태 안에 있다, 명세 3.2) */
+        /** [path]가 [base] 자신이거나 그 아래 상태인지 (자식은 부모 상태 안에 있다) */
         fun within(path: String, base: String) = path == base || path.startsWith("$base/")
     }
 }
 
-/** 상태의 굳은 조건 (명세 3.1). 비어 있으면 진행 상태 */
+/** 상태의 굳은 조건. 비어 있으면 진행 상태 */
 data class StateConds(
     val app: String? = null,
     val activity: String? = null,
@@ -79,11 +79,11 @@ enum class FinalKind(val key: String) {
     }
 }
 
-/** 배우는 화면 특징 (명세 3.8). [f]: 특징 키(`id:` `t:` `h:`) → [있었던 번수, 센 번수] */
+/** 배우는 화면 특징. [f]: 특징 키(`id:` `t:` `h:`) → [있었던 번수, 센 번수] */
 data class Sig(val n: Int, val f: Map<String, Pair<Int, Int>>) {
     enum class Kind(val weight: Float) { REQUIRED(1f), AUX(0.3f), CANDIDATE(0.5f), DROP(0f) }
 
-    /** 센 번수 3 이상만 판정 (명세 3.8 고르기) */
+    /** 센 번수 3 이상만 판정 */
     fun kind(key: String): Kind {
         val (hit, seen) = f[key] ?: return Kind.DROP
         if (seen < MIN_COUNT) return Kind.CANDIDATE
@@ -229,7 +229,7 @@ data class Transition(
     val swipeToFind: Boolean = false,
     /**
      * 누르기만: 맞는 요소가 여럿이고 무엇인지 글자로 알 수 없을 때(글자 없는 같은 id 아이콘) 하나씩 눌러 보며 `to`에 도착할 때까지.
-     * 이미 본 화면이 나오면 다음 자리로 넘어간다 (명세 4.2)
+     * 이미 본 화면이 나오면 다음 자리로 넘어간다
      */
     val tryEach: Boolean = false,
     val settleMs: Long = DEFAULT_SETTLE,
@@ -249,7 +249,7 @@ data class Transition(
     }
 }
 
-/** 전이의 효과 자동 판정 (명세 4.5). 확실히 이동만 하는 것만 NONE */
+/** 전이의 효과 자동 판정. 확실히 이동만 하는 것만 NONE */
 object Effects {
     /** 아무것도 고르지 않고 팝업을 닫는 버튼. '확인'·'동의'·'허용'은 무언가를 승인할 수 있어 넣지 않는다 */
     val CLOSE_WORDS = setOf("닫기", "취소", "나중에", "다음에", "건너뛰기", "Close", "Cancel", "Not now", "Later", "Skip")
@@ -280,7 +280,7 @@ object Effects {
 }
 
 /**
- * v3 레시피 JSON 읽기·쓰기·검사 (명세 2~4장, 9장).
+ * v3 레시피 JSON 읽기·쓰기·검사.
  * 틀리면 [RecipeFormatException](모든 오류를 한 번에), 저장은 하지만 알려야 할 것은 [check]의 경고.
  */
 object MachineJson {
@@ -505,7 +505,7 @@ object MachineJson {
     private fun extras(o: JSONObject, known: Set<String>): Map<String, Any> =
         o.keys().asSequence().filter { it !in known }.associateWith { o.get(it) }
 
-    /** 저장·실행을 막는 오류 (명세 9장) */
+    /** 저장·실행을 막는 오류 */
     private fun errorsOf(m: Machine): List<String> {
         val errs = mutableListOf<String>()
         val paths = m.allStates.map { it.path }.toSet()
@@ -517,7 +517,7 @@ object MachineJson {
         return errs
     }
 
-    /** 저장은 하지만 알릴 것 (명세 9장 경고) */
+    /** 저장은 하지만 알릴 것 */
     fun check(m: Machine): List<String> {
         val w = m.warnings.toMutableList()
         // @start에서 끝 상태까지 길: 상태에 오면 그 자식들(가끔 나오는 화면·팝업)에도 있을 수 있다고 본다
@@ -544,7 +544,7 @@ object MachineJson {
         val entered = m.transitions.flatMap { it.to.orEmpty() }.toSet()
         for (s in m.allStates) {
             val lineage = generateSequence(s.path) { it.substringBeforeLast('/', "").ifEmpty { null } }.toSet()
-            // 자식에 들어오면 부모 안에도 있는 것 (명세 3.2)
+            // 자식에 들어오면 부모 안에도 있는 것
             val reachable = s.final != null || lineage.any { it in entered } || entered.any { e -> s.path.startsWith("$e/") || e.startsWith("${s.path}/") }
             if (!s.isProgress && !reachable && m.transitions.any { Machine.START in it.from }) w += "상태 '${s.path}': 어디서도 들어오지 않음"
             // 끝 상태는 결과 글자 하나로 알아보는 게 보통이고, sig가 있으면 특징으로도 가린다

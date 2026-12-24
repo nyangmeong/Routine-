@@ -1,7 +1,7 @@
 package io.nyangmeong.smartroutine.recipe
 
 /**
- * 녹화 → v3 상태 머신 (명세 10장). 안드로이드 객체 없이 화면 요약([ScreenView])만 받아 단위 테스트한다.
+ * 녹화 → v3 상태 머신. 안드로이드 객체 없이 화면 요약([ScreenView])만 받아 단위 테스트한다.
  *
  * - 동작마다 "하기 직전 화면" = `from`, 다음 동작의 직전 화면(마지막이면 녹화 끝 화면) = `to`.
  * - 화면 → 상태: 같은 앱·액티비티는 부모 하나, 제목·선택된 탭이 있으면 그 자식. 같은 구조면 같은 상태.
@@ -141,7 +141,7 @@ object RecordToV3 {
             }
         }
 
-        /** 같은 구조 안의 내용 묶음 (명세 10장 내용으로 나누기) */
+        /** 같은 구조 안의 내용 묶음 */
         inner class Cluster(val first: ScreenView) {
             val views = mutableListOf(first)
             val feats = SigFeatures.of(first, id).toSet()

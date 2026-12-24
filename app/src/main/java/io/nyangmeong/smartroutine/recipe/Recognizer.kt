@@ -37,7 +37,7 @@ data class ScreenView(
     }
 }
 
-/** 화면 특징 뽑기 (명세 3.8). 버튼 이름·id는 그대로, 그 밖의 글자는 해시 */
+/** 화면 특징 뽑기. 버튼 이름·id는 그대로, 그 밖의 글자는 해시 */
 object SigFeatures {
     private const val MAX_LEN = 30
 
@@ -62,7 +62,7 @@ object SigFeatures {
 }
 
 /**
- * 화면 → 상태 (명세 3.3).
+ * 화면 → 상태.
  * 굳은 조건이 맞고 특징 점수가 기준 이상인 상태 중 가장 깊은 것. 같은 깊이에서 여럿이면 예상 상태, 점수 차이, 아니면 애매함.
  * 끝 상태가 맞으면 다른 상태보다 먼저 고른다(끝났으면 더 할 일이 없다).
  * 구조 조건(액티비티·제목·탭·팝업)도 sig도 없이 글자만으로 알아보는 상태(조상 포함)는 예상 상태일 때만 본다:
@@ -144,7 +144,7 @@ class Recognizer(val m: Machine, private val salt: String = m.id) {
         }
     }
 
-    /** 굳은 조건 (명세 3.1). 액티비티를 모르면(앱 실행 직후) 액티비티는 비교하지 않는다 */
+    /** 굳은 조건. 액티비티를 모르면(앱 실행 직후) 액티비티는 비교하지 않는다 */
     fun hardMatch(s: MState, app: String?, v: ScreenView, recent: (Selector, Long) -> Boolean = { _, _ -> false }): Boolean {
         val c = s.conds
         if (app != null && v.pkg != app) return false
@@ -160,7 +160,7 @@ class Recognizer(val m: Machine, private val salt: String = m.id) {
         return true
     }
 
-    /** 특징 점수 (명세 3.8): 있는 특징의 무게 합 ÷ 전체 무게 합. sig가 없거나 무게 합이 0이면 1 */
+    /** 특징 점수: 있는 특징의 무게 합 ÷ 전체 무게 합. sig가 없거나 무게 합이 0이면 1 */
     fun score(s: MState, feats: Set<String>): Float {
         val sig = s.sig ?: return 1f
         val zero = if (s.isBareFinal) emptySet() else siblingShared[s.path].orEmpty()

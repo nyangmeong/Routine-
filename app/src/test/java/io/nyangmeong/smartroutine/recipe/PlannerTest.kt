@@ -5,7 +5,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** 길 고르기 (명세 4.4): 이정표 순서, 이동만 하는 길 먼저, 실패한 전이 빼기, 팝업은 아래 화면을 가림 */
+/** 길 고르기: 이정표 순서, 이동만 하는 길 먼저, 실패한 전이 빼기, 팝업은 아래 화면을 가림 */
 class PlannerTest {
     private fun run(n: Next): Pair<List<String>, Boolean> {
         assertTrue(n.toString(), n is Next.Run)

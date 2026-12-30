@@ -96,4 +96,22 @@ class ScreenModelTest {
         assertEquals(model, back)
         assertNotNull(back.screens.values.single().updated)
     }
+
+    @Test fun `완전히 지운 레시피의 흔적만 빼고 함께 쓰는 화면은 남긴다`() {
+        val a = withSig(withSig(recipe("a"), "혜택", sigA), "진행", sigA)
+        val b = withSig(recipe("b"), "혜택", sigA)
+        val m1 = ScreenModel.absorb(a, { null }, ScreenModel.Mode.UPDATE, null).single()
+        val model = ScreenModel.absorb(b, { m1 }, ScreenModel.Mode.UPDATE, null).single()
+        assertEquals(2, model.screens.size)
+        assertNull(ScreenModel.forget(model, setOf("a", "b")))
+
+        val left = ScreenModel.forget(model, setOf("b"))!!
+        // a만의 열쇠(진행)는 지우고, 함께 쓰던 혜택은 b만 남김
+        assertEquals(1, left.screens.size)
+        assertEquals(setOf("b:혜택"), left.screens.values.single().users)
+        assertTrue(ScreenModel.forget(model, emptySet())!!.screens.isEmpty())
+        // 누가 쓰는지 모르는 공용 화면은 그대로
+        val unknown = AppScreens("p", mapOf("activity=.X" to ScreenEntry(sigA)))
+        assertNull(ScreenModel.forget(unknown, emptySet()))
+    }
 }

@@ -161,6 +161,11 @@ class MainActivity : ComponentActivity() {
 
     private fun refresh() {
         RecipeRepository.pruneBackups(this)
+        // 휴지통에서 30일 지나 사라졌거나 앱 밖에서 지운 레시피의 흔적을 화면 모델에서 뺀다
+        runCatching { RecipeRepository.pruneScreens(this) }.onFailure {
+            SrLog.e(TAG, "화면 모델 정리 실패", it)
+            toast("화면 모델 정리 실패: ${it.message}")
+        }
         val loaded = RecipeRepository.loadAll(this)
         ShortcutPublisher.publish(this, loaded.recipes)
         state = UiState(

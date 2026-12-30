@@ -38,6 +38,34 @@ object ScreenStore {
     fun attach(context: Context, m: Machine): Machine = ScreenModel.attach(m) { load(context, it) }
 
     /**
+     * 없는 레시피의 흔적을 모든 앱의 화면 모델에서 뺀다([ScreenModel.forget]). 고친 파일마다 "앱: 화면 N개 → M개".
+     * 쓰기에 실패하면 예외(부른 쪽이 알림)
+     */
+    fun forget(context: Context, keep: Set<String>): List<String> = synchronized(lock) {
+        val d = dir(context)?.takeIf { it.isDirectory } ?: return emptyList()
+        val done = mutableListOf<String>()
+        for (f in d.listFiles { f -> f.isFile && f.name.endsWith(".json") }.orEmpty().sortedBy { it.name }) {
+            val pkg = f.name.removeSuffix(".json")
+            val a = load(context, pkg) ?: continue
+            val b = ScreenModel.forget(a, keep) ?: continue
+            write(d, b)
+            done += "$pkg: 화면 ${a.screens.size}개 → ${b.screens.size}개"
+        }
+        if (done.isNotEmpty()) SrLog.i(TAG, "화면 모델에서 없는 레시피의 흔적을 뺌: $done")
+        return done
+    }
+
+    private fun write(d: File, a: AppScreens) {
+        val f = File(d, "${a.pkg}.json")
+        val tmp = File(d, "${a.pkg}.json.tmp")
+        tmp.writeText(ScreenModel.toJson(a).toString(1) + "\n")
+        if (!tmp.renameTo(f)) {
+            f.delete()
+            if (!tmp.renameTo(f)) throw java.io.IOException("화면 모델 저장 실패: $f")
+        }
+    }
+
+    /**
      * 레시피의 특징을 화면 모델에 반영한다. 바뀐 앱 목록. 쓰기에 실패하면 예외(부른 쪽이 알림)
      */
     fun absorb(context: Context, m: Machine, mode: ScreenModel.Mode): List<String> = synchronized(lock) {
@@ -46,15 +74,7 @@ object ScreenStore {
         if (changed.isEmpty()) return emptyList()
         val d = dir(context) ?: throw java.io.IOException("외부 저장소를 쓸 수 없음")
         if (!d.exists() && !d.mkdirs()) throw java.io.IOException("폴더를 만들 수 없음: $d")
-        for (a in changed) {
-            val f = File(d, "${a.pkg}.json")
-            val tmp = File(d, "${a.pkg}.json.tmp")
-            tmp.writeText(ScreenModel.toJson(a).toString(1) + "\n")
-            if (!tmp.renameTo(f)) {
-                f.delete()
-                if (!tmp.renameTo(f)) throw java.io.IOException("화면 모델 저장 실패: $f")
-            }
-        }
+        for (a in changed) write(d, a)
         SrLog.i(TAG, "화면 모델 반영 ($mode): ${m.id} → ${changed.joinToString { "${it.pkg} 화면 ${it.screens.size}개" }}")
         return changed.map { it.pkg }
     }

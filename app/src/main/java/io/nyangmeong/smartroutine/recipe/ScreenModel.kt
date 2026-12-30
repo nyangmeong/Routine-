@@ -113,6 +113,22 @@ object ScreenModel {
         return changed.map { AppScreens(it, out.getValue(it)) }
     }
 
+    /**
+     * 없는 레시피(완전히 지움)의 흔적을 뺀다: users에서 그 레시피의 상태를 빼고, 쓰는 레시피가 하나도 안 남은 화면과
+     * 그 레시피만의 열쇠(`@id/경로`)는 지운다. [keep] = 남길 레시피 id(목록·숨긴 내장·휴지통). 바뀌지 않으면 null.
+     * users가 처음부터 비어 있던 공용 화면은 누가 쓰는지 몰라 그대로 둔다
+     */
+    fun forget(a: AppScreens, keep: Set<String>): AppScreens? {
+        val out = LinkedHashMap<String, ScreenEntry>()
+        for ((k, e) in a.screens) {
+            if (isLocal(k) && k.removePrefix(LOCAL).substringBefore('/') !in keep) continue
+            val users = e.users.filterTo(LinkedHashSet()) { it.substringBefore(':') in keep }
+            if (e.users.isNotEmpty() && users.isEmpty()) continue
+            out[k] = if (users.size == e.users.size) e else e.copy(users = users)
+        }
+        return if (out == a.screens) null else a.copy(screens = out)
+    }
+
     fun toJson(a: AppScreens): JSONObject = JSONObject().apply {
         put("format", FORMAT)
         put("pkg", a.pkg)

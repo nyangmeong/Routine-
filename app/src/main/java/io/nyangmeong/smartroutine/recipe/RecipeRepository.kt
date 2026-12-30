@@ -288,10 +288,35 @@ object RecipeRepository {
         return r.id
     }
 
-    fun deleteBackups(files: List<File>): Int {
+    fun deleteBackups(context: Context, files: List<File>): Int {
         val n = files.count { it.delete() }
         SrLog.i(TAG, "백업 영구 삭제: $n/${files.size}개")
+        pruneScreens(context)
         return n
+    }
+
+    /**
+     * 완전히 지운 레시피(목록·숨긴 내장·휴지통 어디에도 없음)의 흔적을 화면 모델에서 뺀다.
+     * 읽지 못한 레시피·백업이 있으면 그 id를 몰라 흔적을 잘못 지울 수 있으므로 건너뛴다.
+     * 앱을 열 때와 휴지통에서 영구 삭제할 때 부른다. 실패는 예외(부른 쪽이 알림)
+     */
+    fun pruneScreens(context: Context) {
+        val loaded = loadAll(context)
+        if (loaded.errors.isNotEmpty()) {
+            SrLog.w(TAG, "화면 모델 정리 건너뜀: 읽지 못한 레시피가 있음 (${loaded.errors.size}개)")
+            return
+        }
+        val bdir = userRecipeDir(context)?.let { File(it, "backup") }
+        val backupIds = mutableSetOf<String>()
+        for (f in bdir?.listFiles { f -> f.isFile && f.name.endsWith(".json") }.orEmpty()) {
+            val id = runCatching { org.json.JSONObject(f.readText()).getString("id") }.getOrNull()
+            if (id == null) {
+                SrLog.w(TAG, "화면 모델 정리 건너뜀: 백업을 읽지 못함 ${f.name}")
+                return
+            }
+            backupIds += id
+        }
+        ScreenStore.forget(context, loaded.recipes.map { it.id }.toSet() + loaded.hidden + backupIds)
     }
 
     /**

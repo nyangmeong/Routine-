@@ -164,8 +164,9 @@ class TrashActivity : ComponentActivity() {
                 confirmButton = {
                     TextButton(onClick = {
                         confirm = null
-                        val n = RecipeRepository.deleteBackups(files.map { it.file })
-                        toast("${n}개를 지웠습니다")
+                        val n = runCatching { RecipeRepository.deleteBackups(this@TrashActivity, files.map { it.file }) }
+                            .onFailure { SrLog.e(TAG, "영구 삭제 중 화면 모델 정리 실패", it) }
+                        toast(n.fold({ "${it}개를 지웠습니다" }, { "지웠지만 화면 모델 정리에 실패: ${it.message}" }))
                         version++
                     }) { Text("영구 삭제", color = MaterialTheme.colorScheme.error) }
                 },

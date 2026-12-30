@@ -178,5 +178,8 @@ class LearnerTest {
         assertTrue(end.isBareFinal)
         // 파일로 쓰고 다시 읽힘
         MachineJson.parse(MachineJson.write(m3), "n")
+        // 부모와 구조가 같은 자식 진행 상태(같은 화면 안의 중간 단계)는 배우지 않음: 배우면 앞 단계를 건너뜀
+        val withChild = m2.copy(states = m2.states.map { if (it.path == "새 화면") it.copy(children = listOf(MState("눌러 둠", "새 화면/눌러 둠", StateConds()))) else it })
+        assertEquals(withChild, Learner.learnProgress(withChild, "새 화면/눌러 둠", view, "n"))
     }
 }

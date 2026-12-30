@@ -53,7 +53,7 @@ class RunRecipeActivity : Activity() {
         }
 
         if (uri.host == "stop") {
-            val stopped = RecipeRunner.stop("링크로 중단 (${referrer ?: "알 수 없음"})")
+            val stopped = RecipeRunner.stop("링크로 중단 (${referrer ?: "알 수 없음"})") or io.nyangmeong.smartroutine.recorder.TraceReplay.stop()
             Toast.makeText(this, if (stopped) "SmartRoutine 중단" else "실행 중인 작업 없음", Toast.LENGTH_SHORT).show()
             return
         }
@@ -98,7 +98,8 @@ class RunRecipeActivity : Activity() {
             "record" -> {
                 val rec = service.recorder
                 when (val cmd = uri.pathSegments.firstOrNull() ?: "start") {
-                    "start" -> rec.start().fold(
+                    // image=1: 시험용, 앱 안 누르기를 모두 그림 대상으로
+                    "start" -> rec.start(forceImage = uri.getQueryParameter("image") == "1").fold(
                         onSuccess = { Toast.makeText(this, "녹화 시작: 앱을 열고 평소처럼 누르세요. 끝나면 ✓", Toast.LENGTH_LONG).show() },
                         onFailure = { fail("녹화 시작 실패", it.message ?: "") },
                     )
@@ -106,6 +107,18 @@ class RunRecipeActivity : Activity() {
                     "cancel" -> rec.cancel()
                     else -> fail("잘못된 요청", "record/$cmd (start, save, cancel 중 하나)")
                 }
+            }
+
+            "replay" -> {
+                // 시험: 녹화 자료의 터치를 그대로 재생 (smartroutine://replay/<녹화 id>?delay=3&from=<터치 번호>)
+                val id = uri.pathSegments.firstOrNull()
+                if (id.isNullOrBlank()) {
+                    fail("녹화 id 없음", "형식: smartroutine://replay/<녹화 id>")
+                    return
+                }
+                val delay = uri.getQueryParameter("delay")?.toIntOrNull()?.coerceIn(0, 60) ?: 3
+                io.nyangmeong.smartroutine.recorder.TraceReplay.start(service, id, delay, uri.getQueryParameter("from")?.toIntOrNull() ?: 0)?.let { fail("재생 못 함", it); return }
+                Toast.makeText(this, "${delay}초 뒤 녹화 재생", Toast.LENGTH_SHORT).show()
             }
 
             "dump" -> {

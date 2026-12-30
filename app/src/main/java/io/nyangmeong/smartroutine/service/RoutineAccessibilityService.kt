@@ -191,6 +191,9 @@ class RoutineAccessibilityService : AccessibilityService() {
         return tapAt(b.exactCenterX(), b.exactCenterY())
     }
 
+    /** 만든 제스처를 그대로 넣는다 (녹화 재생). 끝까지 들어갔으면 true */
+    suspend fun gesture(g: GestureDescription): Boolean = dispatchGestureAwait(g)
+
     suspend fun tapAt(x: Float, y: Float): Boolean {
         val path = Path().apply { moveTo(x, y) }
         val gesture = GestureDescription.Builder()
@@ -271,6 +274,14 @@ class RoutineAccessibilityService : AccessibilityService() {
     }
 
     /** 길게 누르기: 요소나 가까운 부모의 ACTION_LONG_CLICK, 안 되면 그 자리를 0.8초 누름 */
+    /** 자리를 0.8초 누른다 (그림으로 찾은 자리 등) */
+    suspend fun longPressAt(x: Float, y: Float): Boolean {
+        val path = Path().apply { moveTo(x, y) }
+        val ok = dispatchGestureAwait(GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(path, 0L, 800L)).build())
+        SrLog.d(TAG, "longPressAt($x, $y) → $ok")
+        return ok
+    }
+
     suspend fun longPress(element: UiElement): Boolean {
         var n: AccessibilityNodeInfo? = element.node
         var depth = 0

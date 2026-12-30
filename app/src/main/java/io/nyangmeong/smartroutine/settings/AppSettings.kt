@@ -50,6 +50,16 @@ object AppSettings {
             .apply()
     }
 
+    private const val K_RECORD_TOUCH = "record_touch"
+
+    /** 녹화 때 손가락 터치를 직접 감지 (Android 13+, 시험 기능). 기본 켬 */
+    fun recordTouch(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(K_RECORD_TOUCH, true)
+
+    fun setRecordTouch(context: Context, on: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(K_RECORD_TOUCH, on).apply()
+    }
+
     fun render(template: String, name: String, id: String, sec: Long, message: String): String =
         template.replace("{name}", name).replace("{id}", id).replace("{sec}", sec.toString()).replace("{message}", message)
 }

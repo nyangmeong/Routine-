@@ -100,6 +100,8 @@ class MachineActivity : ComponentActivity() {
     private var backedUp = false
     private var savedOnce by mutableStateOf(false)
     private var fileInfo = ""
+    /** 사용자 사본이 내장 레시피를 덮고 있음 (⋮ 내장본으로 되돌리기) */
+    private var overridesBuiltIn by mutableStateOf(false)
     private var saveError by mutableStateOf<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -132,9 +134,10 @@ class MachineActivity : ComponentActivity() {
 
     private fun load(): Boolean {
         val src = RecipeRepository.source(this, id)
-        val mm = src?.let { runCatching { RecipeRepository.parse(it.json, id) }.onFailure { e -> SrLog.e(TAG, "읽기 실패: $id", e) }.getOrNull() }
+        val mm = src?.let { runCatching { RecipeRepository.parseWithScreens(this, it.json, id) }.onFailure { e -> SrLog.e(TAG, "읽기 실패: $id", e) }.getOrNull() }
             ?: return false
         m = mm
+        overridesBuiltIn = src.userFile != null && RecipeRepository.isBuiltIn(this, id)
         fileInfo = src.userFile?.absolutePath?.let { "파일: $it" + if (RecipeRepository.isBuiltIn(this, id)) " (내장 레시피를 덮어씀)" else "" }
             ?: "앱 내장 레시피 (고치면 사용자 폴더에 복사본을 만들어 덮어씀)"
         SrLog.i(TAG, "열기: $id (상태 ${mm.allStates.size}, 전이 ${mm.transitions.size})")
@@ -186,6 +189,21 @@ class MachineActivity : ComponentActivity() {
         }
     }
 
+    private fun restoreBuiltIn() {
+        try {
+            val msg = RecipeRepository.restoreBuiltIn(this, id)
+            if (!load()) throw IllegalStateException("내장본을 읽지 못함")
+            original = MachineJson.write(m!!)
+            backedUp = false
+            savedOnce = false
+            saveError = null
+            toast("내장본으로 되돌렸습니다: $msg")
+        } catch (e: Exception) {
+            SrLog.e(TAG, "내장본으로 되돌리기 실패: $id", e)
+            toast("내장본으로 되돌리기 실패: ${e.message}")
+        }
+    }
+
     private fun revert() {
         try {
             RecipeRepository.save(this, id, original, backup = false)
@@ -221,6 +239,7 @@ class MachineActivity : ComponentActivity() {
         var menu by remember { mutableStateOf(false) }
         var confirmDelete by remember { mutableStateOf(false) }
         var confirmRevert by remember { mutableStateOf(false) }
+        var confirmBuiltIn by remember { mutableStateOf(false) }
         var sheet by remember { mutableStateOf<Sheet?>(null) }
         Scaffold(
             topBar = {
@@ -235,6 +254,7 @@ class MachineActivity : ComponentActivity() {
                             AppMenu(expanded = menu, onDismiss = { menu = false }, offset = DpOffset((-12).dp, 4.dp)) {
                                 AppMenuItem("이전 버전", onClick = { menu = false; startActivity(TrashActivity.intent(this@MachineActivity, id)) })
                                 AppMenuItem("편집 전으로 되돌리기", enabled = savedOnce, onClick = { menu = false; confirmRevert = true })
+                                if (overridesBuiltIn) AppMenuItem("내장본으로 되돌리기", onClick = { menu = false; confirmBuiltIn = true })
                                 AppMenuItem("특징 빼고 내보내기", onClick = { menu = false; exportWithoutSig(mm) })
                                 AppMenuItem("삭제", color = MaterialTheme.colorScheme.error, onClick = { menu = false; confirmDelete = true })
                             }
@@ -296,6 +316,13 @@ class MachineActivity : ComponentActivity() {
             text = { Text("휴지통에서 되살릴 수 있습니다. 모드 및 루틴에 이 바로가기를 넣어 두었다면 그 루틴은 동작하지 않게 됩니다.") },
             confirmButton = { TextButton(onClick = { confirmDelete = false; delete() }) { Text("삭제", color = MaterialTheme.colorScheme.error) } },
             dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("취소") } },
+        )
+        if (confirmBuiltIn) AlertDialog(
+            onDismissRequest = { confirmBuiltIn = false },
+            title = { Text("내장본으로 되돌리기") },
+            text = { Text("이 폰에서 고치거나 실행하며 배운 사본을 휴지통으로 옮기고, 앱에 들어 있는 레시피를 씁니다. 바로가기와 모드 및 루틴은 그대로 동작합니다.") },
+            confirmButton = { TextButton(onClick = { confirmBuiltIn = false; restoreBuiltIn() }) { Text("되돌리기") } },
+            dismissButton = { TextButton(onClick = { confirmBuiltIn = false }) { Text("취소") } },
         )
         if (confirmRevert) AlertDialog(
             onDismissRequest = { confirmRevert = false },

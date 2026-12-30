@@ -96,8 +96,8 @@ data class ScreenPrint(
          */
         private val HEADING_ID = Regex("(?i).*(action_?bar|tool_?bar|app_?bar|header|page)_?title")
 
-        /** 툴바의 ← 버튼 설명. id 없는 툴바 제목(YouTube 재생목록 화면)은 이 버튼 오른쪽 글자로 찾는다 */
-        private val UP_DESC = ScreenHint.BACK_LABELS
+        /** 툴바의 ←·✕ 버튼 설명. id 없는 툴바 제목(YouTube 재생목록 화면, YT Music 계정 화면의 ✕ '닫기')은 이 버튼 오른쪽 글자로 찾는다 */
+        private val UP_DESC = ScreenHint.BACK_LABELS + setOf("닫기", "Close")
 
         fun of(snap: ScreenSnapshot): ScreenPrint {
             val els = snap.elements

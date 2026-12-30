@@ -27,6 +27,8 @@ data class UiElement(
     val editable: Boolean = false,
     /** 지금 입력 중인 칸 */
     val focused: Boolean = false,
+    /** 체크·토글이 켜짐 (녹화 전후 비교에서 설정 바뀜을 알아본다) */
+    val checked: Boolean = false,
 ) {
     /** 한 줄 요약. 덤프 파일과 (나중에) AI 프롬프트에서 같은 형식을 쓴다. */
     fun toLine(): String = buildString {
@@ -191,6 +193,7 @@ object ScreenReader {
                 parent = parent,
                 editable = node.isEditable,
                 focused = node.isFocused,
+                checked = node.isChecked,
             )
         }
         for (i in 0 until node.childCount) {

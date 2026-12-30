@@ -64,7 +64,7 @@ class RecordToV3Test {
         }
     }
 
-    @Test fun `후보뿐인 sig는 예상 상태면 내용이 달라도 맞음, 예상 아니면 기준대로`() {
+    @Test fun `탭으로 갈리는 상태는 내용이 달라도 맞음 (글자 특징은 안 봄)`() {
         val app = "p"
         val first = Screen(view("홈", "구독", "추천 영상 하나", "추천 영상 둘", "추천 영상 셋", selected = listOf("홈")), "앱 [홈]")
         val m = RecordToV3.build(
@@ -76,8 +76,28 @@ class RecordToV3Test {
         val today = view("홈", "구독", "다른 영상 하나", "다른 영상 둘", "다른 영상 셋", "다른 영상 넷", selected = listOf("홈"))
         val r = Recognizer(m)
         assertEquals(home, (r.recognize(today, expected = listOf(home), finals = false) as? Recognizer.Result.Known)?.state?.path)
-        // 예상하지 않았으면 '홈'은 기준(0.5) 아래라 빠지고 부모(액티비티)까지만
-        assertEquals(home.substringBefore('/'), (r.recognize(today, expected = emptyList(), finals = false) as? Recognizer.Result.Known)?.state?.path)
+        // 탭('홈')만으로 형제와 갈리므로 예상하지 않았어도 '홈' (추천 목록은 매일 바뀐다, 2026-12-30 스토어 게임 탭)
+        assertEquals(home, (r.recognize(today, expected = emptyList(), finals = false) as? Recognizer.Result.Known)?.state?.path)
+    }
+
+    @Test fun `탭 안에서 더 들어간 화면은 탭이 같아도 구조(id)가 달라 탭 상태로 안 봄`() {
+        val app = "p"
+        fun v(ids: List<String>, vararg labels: String) = ScreenView(
+            app, "p.Main", false, null, listOf("홈"),
+            ids.mapIndexed { i, id -> ScreenView.Item("", "", "p:id/$id", "FrameLayout", false, i * 10) } +
+                labels.mapIndexed { i, l -> ScreenView.Item(l, "", "", "Button", true, 500 + i * 100) },
+        )
+        val first = Screen(v(listOf("feed_list", "chip_bar", "feed_item"), "구독", "추천 하나"), "앱 [홈]")
+        val m = RecordToV3.build(
+            "rec_z", "z", "g",
+            listOf(Step(Act.Launch(app, true), null), Step(tap("구독"), first)),
+            end = Screen(view("홈", "구독", "채널", selected = listOf("구독")), "앱 [구독]"), verify = null,
+        ).machine
+        val home = m.transitions[1].from.single()
+        val r = Recognizer(m)
+        assertEquals(home, (r.recognize(v(listOf("feed_list", "chip_bar", "feed_item"), "구독", "다른 추천"), finals = false) as? Recognizer.Result.Known)?.state?.path)
+        val deeper = v(listOf("channel_header", "video_grid", "subscribe_button"), "구독", "채널 영상")
+        assertEquals(home.substringBefore('/'), (r.recognize(deeper, finals = false) as? Recognizer.Result.Known)?.state?.path)
     }
 
     @Test fun `팝업은 액티비티 부모의 자식(첫 버튼 글자), 메뉴 열기는 이동만, 지나온 화면으로 끝나면 조건 없는 끝`() {

@@ -40,6 +40,21 @@ class BuiltInTest {
         for (t in listOf("게임", "앱", "발견")) assertEquals(t, "스토어", (rec.recognize(RecognizerTest.screen("galaxy_$t")) as Recognizer.Result.Known).state.path)
     }
 
+    @Test fun `갤스 월요일 - 참여하기, 약관동의는 전체 동의 뒤 응모 완료, 광고 페이지는 닫기`() {
+        val m = load("galaxy_store_attendance")
+        val p = Planner(m)
+        // 출석 페이지에 들어왔다(이정표 1개 지남). 참여 버튼 글자는 주마다 다름
+        fun first(cur: String) = (p.next(cur, 1) as Planner.Next.Run).t.id
+        assertEquals("t5", first("출석 페이지/참여 전"))
+        assertTrue(m.transitions.single { it.id == "t5" }.let { (it.action as Action.Tap).target.textContains == listOf("참여하기") })
+        // 약관동의에서는 바로 응모하지 않고 전체 동의부터 (동의함은 진행 상태라 화면으로는 안 알아봄)
+        assertEquals("t6", first("약관동의"))
+        assertTrue(m.state("약관동의/동의함")!!.isProgress)
+        assertEquals("t8", first("약관동의/동의함"))
+        // 실행 직후 뜨는 광고 페이지는 닫고 스토어로
+        assertEquals("t9", (p.next("광고 페이지", 0) as Planner.Next.Run).t.id)
+    }
+
     @Test fun `설정 시험 - 진행 상태로 이어지고 끝 상태는 글자로`() {
         val m = load("settings_test")
         assertTrue(m.state("설정")!!.isProgress)

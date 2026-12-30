@@ -29,6 +29,7 @@ import io.nyangmeong.smartroutine.SrLog
  * 접근성 서비스의 TYPE_ACCESSIBILITY_OVERLAY 창이라 "다른 앱 위에 표시" 권한이 필요 없다.
  * 포커스를 받지 않는 창이라 키 입력과 "활성 창"이 바뀌지 않고, ScreenReader도 앱 창만 읽으므로 레시피 매칭에 끼지 않는다.
  * 레시피 탭은 대부분 ACTION_CLICK이라 팝업이 버튼을 가려도 눌린다 (좌표 탭으로 대체될 때만 가릴 수 있음).
+ * 팝업은 끌어서 옮길 수 있고, 옮긴 자리는 다음에 띄울 때도 쓴다(앱을 다시 켜기 전까지).
  */
 class RunOverlay(private val service: AccessibilityService) {
     private companion object {
@@ -121,6 +122,14 @@ class RunOverlay(private val service: AccessibilityService) {
     private var onStop: (() -> Unit)? = null
     private var onSave: (() -> Unit)? = null
     private var recording = false
+    /** 끌어 옮긴 자리 (오른쪽·아래에서 떨어진 px). null이면 기본 자리 */
+    private var placedX: Int? = null
+    private var placedY: Int? = null
+
+    /** 지금 팝업이 차지한 화면 자리. 녹화가 사진에서 그림을 자를 때 이 자리를 피한다. 어느 스레드에서 읽어도 된다 */
+    @Volatile
+    var bounds: android.graphics.Rect? = null
+        private set
 
     private val ticker = object : Runnable {
         override fun run() {
@@ -165,8 +174,22 @@ class RunOverlay(private val service: AccessibilityService) {
                 PixelFormat.TRANSLUCENT,
             ).apply {
                 gravity = Gravity.BOTTOM or Gravity.END
-                x = dp(16)
-                y = dp(110) // 앱 하단 탭바(갤스 혜택/메뉴 등) 위
+                x = placedX ?: dp(16)
+                y = placedY ?: dp(110) // 앱 하단 탭바(갤스 혜택/메뉴 등) 위
+            }
+            v.addOnLayoutChangeListener { lv, _, _, _, _, _, _, _, _ -> updateBounds(lv) }
+            (v as? DragRow)?.onDrag = { dx, dy, done ->
+                // 오른쪽·아래 기준이라 손가락이 오른쪽으로 가면 x가 준다
+                val dm = service.resources.displayMetrics
+                lp.x = (lp.x - dx).coerceIn(0, (dm.widthPixels - v.width).coerceAtLeast(0))
+                lp.y = (lp.y - dy).coerceIn(0, (dm.heightPixels - v.height).coerceAtLeast(0))
+                runCatching { wm().updateViewLayout(v, lp) }
+                if (done) {
+                    placedX = lp.x
+                    placedY = lp.y
+                    SrLog.d(TAG, "팝업 옮김: 오른쪽 ${lp.x}px, 아래 ${lp.y}px")
+                    main.post { updateBounds(v) }
+                }
             }
             wm().addView(v, lp)
             view = v
@@ -204,13 +227,14 @@ class RunOverlay(private val service: AccessibilityService) {
             SrLog.d(TAG, "hide")
         }
         view = null
+        bounds = null
         timeText = null
         pauseButton = null
     }
 
     private fun build(): View {
         val ctx = service
-        val root = LinearLayout(ctx).apply {
+        val root = DragRow(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(14), dp(6), dp(6), dp(6))
@@ -342,6 +366,58 @@ class RunOverlay(private val service: AccessibilityService) {
         askCancel = null
         askView?.let { v -> runCatching { wm().removeView(v) }.onFailure { SrLog.w(TAG, "질문 제거 실패: $it") } }
         askView = null
+    }
+
+    private fun updateBounds(v: View) {
+        val loc = IntArray(2)
+        v.getLocationOnScreen(loc)
+        bounds = android.graphics.Rect(loc[0], loc[1], loc[0] + v.width, loc[1] + v.height)
+    }
+
+    /** 끌면 옮기는 줄: 손가락이 조금(터치 슬롭) 넘게 움직이면 버튼 누르기 대신 옮기기로 가로챈다 */
+    private class DragRow(ctx: android.content.Context) : LinearLayout(ctx) {
+        /** 움직인 양(px)과 끝났는지 */
+        var onDrag: ((dx: Int, dy: Int, done: Boolean) -> Unit)? = null
+        private val slop = android.view.ViewConfiguration.get(ctx).scaledTouchSlop
+        private var downX = 0f
+        private var downY = 0f
+        private var lastX = 0f
+        private var lastY = 0f
+        private var dragging = false
+
+        override fun onInterceptTouchEvent(e: android.view.MotionEvent): Boolean {
+            when (e.actionMasked) {
+                android.view.MotionEvent.ACTION_DOWN -> {
+                    downX = e.rawX; downY = e.rawY; lastX = e.rawX; lastY = e.rawY
+                    dragging = false
+                }
+                android.view.MotionEvent.ACTION_MOVE ->
+                    if (!dragging && (kotlin.math.abs(e.rawX - downX) > slop || kotlin.math.abs(e.rawY - downY) > slop)) dragging = true
+            }
+            return dragging
+        }
+
+        @android.annotation.SuppressLint("ClickableViewAccessibility")
+        override fun onTouchEvent(e: android.view.MotionEvent): Boolean {
+            when (e.actionMasked) {
+                android.view.MotionEvent.ACTION_DOWN -> {
+                    downX = e.rawX; downY = e.rawY; lastX = e.rawX; lastY = e.rawY
+                    dragging = false
+                }
+                android.view.MotionEvent.ACTION_MOVE -> {
+                    if (!dragging && (kotlin.math.abs(e.rawX - downX) > slop || kotlin.math.abs(e.rawY - downY) > slop)) dragging = true
+                    if (dragging) {
+                        onDrag?.invoke((e.rawX - lastX).toInt(), (e.rawY - lastY).toInt(), false)
+                        lastX = e.rawX; lastY = e.rawY
+                    }
+                }
+                android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> {
+                    if (dragging) onDrag?.invoke((e.rawX - lastX).toInt(), (e.rawY - lastY).toInt(), true)
+                    dragging = false
+                }
+            }
+            return true
+        }
     }
 
     private fun icon(kind: Icon.Kind) = Icon(kind, dp(2).toFloat() + 0.5f)

@@ -41,6 +41,9 @@ data class ScreenView(
 object SigFeatures {
     private const val MAX_LEN = 30
 
+    /** 글자 특징 해시에 섞는 값. 화면 모델을 같은 앱의 레시피들이 함께 쓰므로 레시피와 상관없이 하나 */
+    const val SALT = "screen"
+
     fun of(v: ScreenView, salt: String): List<String> {
         val byTop = v.items.sortedBy { it.top }
         val ids = byTop.mapNotNull { e ->
@@ -56,7 +59,7 @@ object SigFeatures {
     /** 앞뒤 공백 지우고, 비었거나 숫자가 들었거나 30자 넘으면 안 씀 (매번 바뀌는 시각·개수·긴 글) */
     private fun usable(s: String) = s.isNotBlank() && s.length <= MAX_LEN && s.none(Char::isDigit) && '\n' !in s
 
-    /** 레시피 id를 섞은 SHA-256 앞 10자리: 같은 글자인지만 알 수 있고 원문은 남지 않는다 */
+    /** [salt]를 섞은 SHA-256 앞 10자리: 같은 글자인지만 알 수 있고 원문은 남지 않는다 */
     fun hash(salt: String, text: String): String =
         MessageDigest.getInstance("SHA-256").digest("$salt\u0000${text.trim()}".toByteArray()).joinToString("") { "%02x".format(it) }.take(10)
 }
@@ -68,7 +71,7 @@ object SigFeatures {
  * 구조 조건(액티비티·제목·탭·팝업)도 sig도 없이 글자만으로 알아보는 상태(조상 포함)는 예상 상태일 때만 본다:
  * '확인'·'참여하기' 같은 글자는 다른 화면에도 있어서, 아무 때나 맞으면 엉뚱한 갈래를 탄다
  */
-class Recognizer(val m: Machine, private val salt: String = m.id) {
+class Recognizer(val m: Machine, private val salt: String = SigFeatures.SALT) {
     sealed interface Result {
         val key: String
 
@@ -95,6 +98,30 @@ class Recognizer(val m: Machine, private val salt: String = m.id) {
     private val siblingShared: Map<String, Set<String>> = m.allStates.associate { s ->
         val sibs = (s.parentPath?.let { m.state(it)?.children } ?: m.states).filter { it !== s && !it.isBareFinal }
         s.path to sibs.flatMap { sib -> sib.sig?.let { g -> g.f.keys.filter { g.kind(it) != Sig.Kind.DROP } }.orEmpty() }.toSet()
+    }
+
+    /**
+     * 구조 조건(선택된 탭·제목·액티비티)만으로 형제와 갈리는 상태: sig는 글자 말고 화면 구조(id) 특징으로만 본다.
+     * 탭으로 나뉜 화면(스토어 발견·게임·혜택)은 내용(추천 게임 이름)이 매번 바뀌어, 몇 번 본 내용을 필수 특징으로 배우면
+     * 다음 실행에서 탭이 맞는데도 그 상태로 못 알아봤다 (2026-12-30). 구조 특징은 남기는 까닭: 탭 안에서 더 들어간 화면은
+     * 탭 선택이 그대로라 구조 조건으로는 못 가르고, 화면 구조(id)가 다르다
+     */
+    val structural: Set<String> = m.allStates.filter { s ->
+        val c = s.conds
+        if (s.final != null || (c.selected.isEmpty() && c.heading == null)) return@filter false
+        val sibs = (s.parentPath?.let { m.state(it)?.children } ?: m.states).filter { it !== s && !it.isBareFinal && it.final == null }
+        sibs.all { o -> structurallyApart(c, o.conds) }
+    }.map { it.path }.toSet()
+
+    private fun structurallyApart(a: StateConds, b: StateConds): Boolean {
+        if (a.activity != null && b.activity != null && a.activity != b.activity) return true
+        if (a.heading != null && b.heading != null && ScreenHint.normHeading(a.heading) != ScreenHint.normHeading(b.heading)) return true
+        if (a.selected.isNotEmpty() && b.selected.isNotEmpty()) {
+            val x = a.selected.map(ScreenHint::normTab).toSet()
+            val y = b.selected.map(ScreenHint::normTab).toSet()
+            if (x.intersect(y).isEmpty()) return true
+        }
+        return false
     }
 
     /** 글자만으로 알아보는 상태: 자신과 조상에 구조 조건도 sig도 없음 (끝 상태는 빼고) */
@@ -133,7 +160,7 @@ class Recognizer(val m: Machine, private val salt: String = m.id) {
             if (s.isBareFinal && !bareFinals) continue
             if (s.path in weak && expected.none { Machine.within(s.path, it) }) continue
             if (!hardMatch(s, app, v, recent)) continue
-            val sc = score(s, feats)
+            val sc = if (s.path in structural) score(s, feats, idsOnly = true) else score(s, feats)
             // 아직 후보뿐인 sig(녹화 직후 등)는 예상 상태(와 그 조상)를 막지 않는다: 첫 화면의 추천 목록은 다음엔 다르다.
             // 자기 seen 조건이 맞은 상태도 (내용으로 나눈 자식: 게임 이름 글자가 맞으면 그 화면)
             // 조건 없는 끝 상태는 화면 비교(점수)가 유일한 증거라 봐주지 않는다
@@ -160,13 +187,14 @@ class Recognizer(val m: Machine, private val salt: String = m.id) {
         return true
     }
 
-    /** 특징 점수: 있는 특징의 무게 합 ÷ 전체 무게 합. sig가 없거나 무게 합이 0이면 1 */
-    fun score(s: MState, feats: Set<String>): Float {
+    /** 특징 점수: 있는 특징의 무게 합 ÷ 전체 무게 합. sig가 없거나 무게 합이 0이면 1. [idsOnly]: 화면 구조(id) 특징만 */
+    fun score(s: MState, feats: Set<String>, idsOnly: Boolean = false): Float {
         val sig = s.sig ?: return 1f
         val zero = if (s.isBareFinal) emptySet() else siblingShared[s.path].orEmpty()
         var all = 0f
         var got = 0f
         for (k in sig.f.keys) {
+            if (idsOnly && !k.startsWith("id:")) continue
             val w = if (k in zero) 0f else sig.kind(k).weight
             all += w
             if (k in feats) got += w

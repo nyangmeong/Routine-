@@ -93,6 +93,15 @@
                 <data android:scheme="smartroutine" />
             </intent-filter>
         </activity>
+
+        <!-- Shizuku(ADB 권한)가 우리 앱에 권한을 넘겨주는 통로. 녹화 때 터치 원시 입력을 읽는 데만 쓴다 -->
+        <provider
+            android:name="rikka.shizuku.ShizukuProvider"
+            android:authorities="${applicationId}.shizuku"
+            android:enabled="true"
+            android:exported="true"
+            android:multiprocess="false"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
     </application>
 
 </manifest>

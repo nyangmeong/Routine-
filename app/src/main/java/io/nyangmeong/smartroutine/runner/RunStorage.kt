@@ -70,17 +70,24 @@ object RunStorage {
     fun saveShot(context: Context, folder: String, fileName: String, bmp: Bitmap): File? {
         val d = dir(context, folder) ?: return null
         val f = File(d, fileName)
-        val small = Bitmap.createScaledBitmap(
-            bmp, (bmp.width * SHOT_SCALE).toInt().coerceAtLeast(1), (bmp.height * SHOT_SCALE).toInt().coerceAtLeast(1), true,
-        )
         return try {
-            f.outputStream().use { out ->
-                if (!small.compress(Bitmap.CompressFormat.JPEG, SHOT_QUALITY, out)) throw IOException("compress()가 false 반환")
-            }
+            writeJpeg(bmp, f)
             f
         } catch (e: IOException) {
             SrLog.e(TAG, "스크린샷 저장 실패: $folder/$fileName", e)
             null
+        }
+    }
+
+    /** [bmp]를 [SHOT_SCALE] 크기, JPEG [SHOT_QUALITY]로 [f]에 쓴다. 실패하면 IOException */
+    fun writeJpeg(bmp: Bitmap, f: File, scale: Float = SHOT_SCALE) {
+        val small = if (scale == 1f) bmp else Bitmap.createScaledBitmap(
+            bmp, (bmp.width * scale).toInt().coerceAtLeast(1), (bmp.height * scale).toInt().coerceAtLeast(1), true,
+        )
+        try {
+            f.outputStream().use { out ->
+                if (!small.compress(Bitmap.CompressFormat.JPEG, SHOT_QUALITY, out)) throw IOException("compress()가 false 반환")
+            }
         } finally {
             if (small !== bmp) small.recycle()
         }

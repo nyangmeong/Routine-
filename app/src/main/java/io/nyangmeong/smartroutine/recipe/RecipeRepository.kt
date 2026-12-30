@@ -85,7 +85,7 @@ object RecipeRepository {
         hidden.forEach { byId.remove(it) }
         // 사용자가 끌어서 정한 순서. 순서에 없는 레시피(새로 녹화한 것 등)는 뒤에
         val order = order(context).withIndex().associate { (i, id) -> id to i }
-        val list = byId.values.withIndex().sortedBy { (i, r) -> order[r.id] ?: (order.size + i) }.map { it.value }
+        val list = byId.values.withIndex().sortedBy { (i, r) -> order[r.id] ?: (order.size + i) }.map { ScreenStore.attach(context, it.value) }
         SrLog.i(TAG, "loadAll: ${list.size}개 로드 (${list.map { it.id }}), 숨김 $hidden, 오류 ${errors.size}개")
         return LoadResult(list, errors, hidden)
     }
@@ -119,7 +119,7 @@ object RecipeRepository {
         fun of(json: String, name: String, file: File?): MachineSource? {
             val o = runCatching { JSONObject(json) }.getOrNull() ?: return null
             if (o.optString("id") != id) return null
-            return MachineSource(MachineJson.parse(o, name), file)
+            return MachineSource(ScreenStore.attach(context, MachineJson.parse(o, name)), file)
         }
         userRecipeDir(context)?.listFiles { f -> f.isFile && f.name.endsWith(".json") }?.sortedBy { it.name }?.forEach { f ->
             runCatching { f.readText() }.getOrNull()?.let { of(it, f.name, f) }?.let { return it }
@@ -132,9 +132,15 @@ object RecipeRepository {
         return null
     }
 
-    /** 실행이 배운 것을 레시피 파일에 쓴다 (백업 없음: 단계 구성이 아니라 기록이라서) */
-    fun saveMachine(file: File, m: Machine): Result<Unit> = runCatching {
-        val text = MachineJson.write(m)
+    /** 레시피 JSON을 읽고 화면 모델의 특징을 붙인다 (편집 화면) */
+    fun parseWithScreens(context: Context, json: String, source: String): Machine = ScreenStore.attach(context, parse(json, source))
+
+    /**
+     * 실행이 배운 것을 쓴다 (백업 없음: 단계 구성이 아니라 기록이라서). 화면 특징은 화면 모델에, 나머지는 레시피 파일에
+     */
+    fun saveMachine(context: Context, file: File, m: Machine): Result<Unit> = runCatching {
+        ScreenStore.absorb(context, m, ScreenModel.Mode.UPDATE)
+        val text = MachineJson.write(ScreenModel.strip(m))
         MachineJson.parse(text, file.name) // 다시 읽히는지 확인하고 쓴다
         file.writeText(text)
         SrLog.i(TAG, "saveMachine: ${m.id} → ${file.name}")
@@ -155,12 +161,14 @@ object RecipeRepository {
     fun save(context: Context, id: String, json: String, backup: Boolean = true): File {
         val parsed = parse(json, "저장할 레시피 $id")
         require(parsed.id == id) { "레시피 id를 바꿀 수 없음 ($id → ${parsed.id})" }
+        // 화면 특징(sig)은 앱별 화면 모델로, 레시피 파일에는 경로만
+        ScreenStore.absorb(context, parsed, ScreenModel.Mode.UPDATE)
         val dir = userRecipeDir(context) ?: throw IOException("외부 저장소를 쓸 수 없음")
         dir.mkdirs()
         val existing = source(context, id)?.userFile
         if (backup) existing?.let { backup(dir, id, it) }
         val file = existing ?: File(dir, "$id.json")
-        file.writeText(JsonFormat.format(JSONObject(json)) + "\n")
+        file.writeText(MachineJson.write(ScreenModel.strip(parsed)))
         setHidden(context, id, false)
         SrLog.i(TAG, "save: $id → ${file.absolutePath}")
         ShortcutPublisher.publish(context, loadAll(context).recipes)
@@ -180,6 +188,21 @@ object RecipeRepository {
      * 레시피를 지운다. 사용자 파일은 recipes/backup/으로 옮긴다(실수해도 되살릴 수 있게).
      * 내장 레시피는 파일을 지울 수 없으므로 숨긴다. 결과 설명을 돌려준다.
      */
+    /**
+     * 내장 레시피를 덮어쓴 사용자 사본만 휴지통(backup/)으로 옮겨 내장본을 다시 쓰게 한다.
+     * [delete]와 달리 내장본을 숨기지 않아 바로가기(모드 및 루틴에 넣은 것)는 그대로다
+     */
+    fun restoreBuiltIn(context: Context, id: String): String {
+        if (!isBuiltIn(context, id)) throw IOException("내장 레시피가 아님: $id")
+        val dir = userRecipeDir(context) ?: throw IOException("사용자 레시피 폴더를 열 수 없음")
+        val userFile = source(context, id)?.userFile ?: throw IOException("덮어쓴 사본이 없음: $id")
+        backup(dir, id, userFile)
+        if (!userFile.delete()) throw IOException("파일을 지우지 못함: ${userFile.absolutePath}")
+        SrLog.i(TAG, "restoreBuiltIn: $id — 사본을 backup/에 옮기고 내장본 사용")
+        ShortcutPublisher.publish(context, loadAll(context).recipes)
+        return "사본은 recipes/backup/에 옮겨 둠 (${BACKUP_KEEP_DAYS}일 보관)"
+    }
+
     fun delete(context: Context, id: String): String {
         val dir = userRecipeDir(context)
         val userFile = source(context, id)?.userFile

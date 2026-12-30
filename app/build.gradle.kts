@@ -74,6 +74,9 @@ dependencies {
     implementation(libs.kotlinx.coroutines.android)
     // AI 복구의 로컬 모델: Gemma 4 E2B (.litertlm, 텍스트+이미지 입력). ML Kit GenAI Decision은 다른 앱이 앞에 있으면 막혀서 안 씀
     implementation(libs.litertlm.android)
+    // 녹화 때 터치스크린 원시 입력(getevent)을 읽는 ADB 권한. 없으면 녹화는 접근성만으로
+    implementation(libs.shizuku.api)
+    implementation(libs.shizuku.provider)
     debugImplementation(libs.androidx.compose.ui.tooling)
     testImplementation(libs.junit)
     // 단위 테스트에서 org.json을 실제로 쓰기 위해 (안드로이드 것은 JVM 테스트에서 비어 있음)

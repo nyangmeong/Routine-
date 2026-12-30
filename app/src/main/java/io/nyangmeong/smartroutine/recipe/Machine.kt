@@ -381,8 +381,8 @@ object MachineJson {
             )
         }
 
-    /** 틀린 sig는 통째로 버리고 경고만 (레시피는 실행) */
-    private fun parseSig(o: JSONObject, path: String, warns: MutableList<String>): Sig? {
+    /** 틀린 sig는 통째로 버리고 경고만 (레시피는 실행). 화면 모델 파일([ScreenModel])도 이것으로 읽는다 */
+    fun parseSig(o: JSONObject, path: String, warns: MutableList<String>): Sig? {
         val f = o.optJSONObject("f") ?: return null
         val map = LinkedHashMap<String, Pair<Int, Int>>()
         for (k in f.keys()) {
@@ -580,6 +580,9 @@ object MachineJson {
 
     fun write(m: Machine): String = JsonFormat.format(toJson(m)) + "\n"
 
+    fun sigJson(g: Sig): JSONObject =
+        JSONObject().put("n", g.n).put("f", JSONObject().apply { g.f.forEach { (k, v) -> put(k, JSONArray().put(v.first).put(v.second)) } })
+
     private fun notifyJson(n: NotifyTexts): JSONObject? {
         if (n.success == null && n.fail == null && n.stopped == null) return null
         return JSONObject().apply { n.success?.let { put("success", it) }; n.fail?.let { put("fail", it) }; n.stopped?.let { put("stopped", it) } }
@@ -602,9 +605,7 @@ object MachineJson {
                 if (s.recentMs > 0) put("recentMs", s.recentMs)
                 s.message?.let { put("message", it) }
                 s.extra.forEach { (k, v) -> put(k, v) }
-                s.sig?.let { g ->
-                    put("sig", JSONObject().put("n", g.n).put("f", JSONObject().apply { g.f.forEach { (k, v) -> put(k, JSONArray().put(v.first).put(v.second)) } }))
-                }
+                s.sig?.let { put("sig", sigJson(it)) }
                 if (s.children.isNotEmpty()) put("states", statesJson(s.children, app))
             })
         }
@@ -612,7 +613,7 @@ object MachineJson {
 
     /** 글자 하나짜리 textAny는 글자로 줄인다 */
     private fun selectorJson(s: Selector): Any =
-        if (s.textAny.size == 1 && s.textContains.isEmpty() && s.resourceId == null && s.className == null && s.index == 0 && s.near == null) s.textAny[0] else s.toJson()
+        if (s.textAny.size == 1 && s.textContains.isEmpty() && s.resourceId == null && s.className == null && s.index == 0 && s.near == null && s.image == null) s.textAny[0] else s.toJson()
 
     private fun selectorsJson(l: List<Selector>) = JSONArray().apply { l.forEach { put(selectorJson(it)) } }
 

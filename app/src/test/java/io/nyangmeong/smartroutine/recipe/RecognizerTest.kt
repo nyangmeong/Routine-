@@ -86,7 +86,7 @@ class RecognizerTest {
     @Test fun `Play 스토어 탭은 배운 특징으로 갈린다 (한 번 본 뒤, 세 번 본 뒤)`() {
         for (visits in listOf(1, 3)) {
             val sigs = playTabs.associateWith { t ->
-                val f = SigFeatures.of(screen("play_$t"), "r")
+                val f = SigFeatures.of(screen("play_$t"), SigFeatures.SALT)
                 (2..visits).fold(Sig.first(f)) { s, _ -> s.observe(f) }
             }
             val r = Recognizer(playMachine(sigs))
@@ -95,7 +95,7 @@ class RecognizerTest {
     }
 
     @Test fun `세 번 본 뒤에는 모든 탭에 있는 특징(하단 탭 이름)은 구분에 안 쓰고, 남의 탭 점수는 낮다`() {
-        val feats = playTabs.associateWith { SigFeatures.of(screen("play_$it"), "r") }
+        val feats = playTabs.associateWith { SigFeatures.of(screen("play_$it"), SigFeatures.SALT) }
         val sigs = feats.mapValues { (_, f) -> Sig.first(f).observe(f).observe(f) }
         val m = playMachine(sigs)
         val r = Recognizer(m)

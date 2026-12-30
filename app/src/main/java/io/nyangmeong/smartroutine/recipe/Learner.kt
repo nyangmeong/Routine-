@@ -238,6 +238,9 @@ object Learner {
                 popup = true.takeIf { v.popup && lineage.none { it.conds.popup == true } },
             )
             if (conds.isEmpty() && feats.isEmpty()) return m
+            // 부모와 구조가 같은 자식(같은 화면 안의 중간 단계, 예: 동의 체크 뒤)은 특징만으로는 부모와 못 가른다.
+            // 배우면 다음엔 들어오자마자 그 자식으로 알아봐 앞 단계를 건너뛰므로 진행 상태로 둔다
+            if (lineage.isNotEmpty() && conds.isEmpty()) return m
             s.copy(conds = conds, sig = feats.takeIf { it.isNotEmpty() }?.let { Sig.first(it) })
         }
         fun put(list: List<MState>): List<MState> = list.map { if (it.path == path) filled else it.copy(children = put(it.children)) }

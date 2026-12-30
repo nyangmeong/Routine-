@@ -523,6 +523,25 @@ class MainActivity : ComponentActivity() {
         )
         Hint("녹화 때만 우연히 나온 화면(안내 등)의 단계는 다음 실행에서 그 화면이 안 나오면 건너뜁니다.")
         Hint("이름 없는 카드(재생목록 등)는 편집 화면에서 앱 실행 단계에 링크를 넣는 편이 확실합니다.")
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+            var touch by remember { mutableStateOf(AppSettings.recordTouch(this@MainActivity)) }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("터치 직접 감지 (시험)")
+                    Text(
+                        "녹화하는 동안 손가락이 닿은 자리를 직접 봅니다. 클릭 신호를 안 보내는 앱 대비. 지금은 로그(SR/Recorder)만 남깁니다. " +
+                            "녹화 중 터치가 이상하면 끄세요",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(checked = touch, onCheckedChange = {
+                    touch = it
+                    AppSettings.setRecordTouch(this@MainActivity, it)
+                    SrLog.i(TAG, "터치 직접 감지 설정: $it")
+                })
+            }
+        }
         HorizontalDivider()
         Text("녹화 없이 만들기", style = MaterialTheme.typography.titleLarge)
         var pick by remember { mutableStateOf(false) }

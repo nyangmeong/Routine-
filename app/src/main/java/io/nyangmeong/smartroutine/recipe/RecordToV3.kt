@@ -144,7 +144,7 @@ object RecordToV3 {
         /** 같은 구조 안의 내용 묶음 */
         inner class Cluster(val first: ScreenView) {
             val views = mutableListOf(first)
-            val feats = SigFeatures.of(first, id).toSet()
+            val feats = SigFeatures.of(first, SigFeatures.SALT).toSet()
         }
 
         /**
@@ -197,7 +197,7 @@ object RecordToV3 {
                     // 사용자가 넘긴 뒤 누른 화면은 특징이 많이 바뀌어도 같은 내용일 수 있어 글자 바뀜만 본다
                     val scrolled = (steps.getOrNull(k)?.act as? Act.Tap)?.scroll == true
                     val changed = changedIds(pv, v)
-                    val differs = changed.isNotEmpty() || (!scrolled && jaccard(SigFeatures.of(pv, id).toSet(), SigFeatures.of(v, id).toSet()) < SPLIT_JACCARD)
+                    val differs = changed.isNotEmpty() || (!scrolled && jaccard(SigFeatures.of(pv, SigFeatures.SALT).toSet(), SigFeatures.of(v, SigFeatures.SALT).toSet()) < SPLIT_JACCARD)
                     if (!differs) prev else match(list - prev, v, keyIds[sb], strict = true)
                 } else match(list, v, keyIds[sb], strict = false)
                 val c = chosen?.also { it.views += v } ?: Cluster(v).also { list += it }
@@ -240,7 +240,7 @@ object RecordToV3 {
             val text = keyId?.let { onceText(v, it) }
             val ok = if (keyId != null && text != null) list.filter { onceText(it.first, keyId) == text } else list
             if (keyId != null && text != null && ok.isEmpty()) return null
-            val f = SigFeatures.of(v, id).toSet()
+            val f = SigFeatures.of(v, SigFeatures.SALT).toSet()
             val best = ok.maxByOrNull { jaccard(it.feats, f) } ?: return null
             return best.takeIf { !strict || (keyId != null && text != null) || jaccard(best.feats, f) >= SPLIT_JACCARD }
         }
@@ -338,7 +338,7 @@ object RecordToV3 {
             // 자식이 있는 상태는 sig 없음 (위 설명). 처음 본 화면으로 만들고 다시 본 화면을 센다.
             // 끝 상태는 조건 없는 끝(`완료`)만: 녹화 끝 화면과 비교하는 데 쓴다
             val sig = if (sb.children.isEmpty() && sb.views.isNotEmpty() && (sb.final == null || sb.conds.isEmpty())) {
-                sb.views.drop(1).fold(Sig.first(SigFeatures.of(sb.views[0], id))) { s, v -> s.observe(SigFeatures.of(v, id)) }
+                sb.views.drop(1).fold(Sig.first(SigFeatures.of(sb.views[0], SigFeatures.SALT))) { s, v -> s.observe(SigFeatures.of(v, SigFeatures.SALT)) }
             } else null
             return MState(
                 name = sb.name,

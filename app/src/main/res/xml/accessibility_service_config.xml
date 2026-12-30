@@ -6,12 +6,14 @@
     flagIncludeNotImportantViews: 레이아웃용 노드까지 받아서 텍스트 누락을 줄임
     flagRetrieveInteractiveWindows: 팝업/다이얼로그 창까지 탐색
     canTakeScreenshot: 실행 결과 스크린샷 저장 (Android 11+)
+    canRequestTouchExplorationMode: 녹화 중에만 손가락 터치를 직접 감지 (TouchWatch, Android 13+). 평소엔 켜지 않는다
 -->
 <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
     android:accessibilityEventTypes="typeAllMask"
     android:accessibilityFeedbackType="feedbackGeneric"
     android:accessibilityFlags="flagDefault|flagReportViewIds|flagIncludeNotImportantViews|flagRetrieveInteractiveWindows"
     android:canPerformGestures="true"
+    android:canRequestTouchExplorationMode="true"
     android:canRetrieveWindowContent="true"
     android:canTakeScreenshot="true"
     android:description="@string/accessibility_service_description"

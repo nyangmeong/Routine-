@@ -14,6 +14,9 @@ import io.nyangmeong.smartroutine.recipe.Machine
 import io.nyangmeong.smartroutine.recipe.MachineJson
 import io.nyangmeong.smartroutine.recipe.Planner
 import io.nyangmeong.smartroutine.recipe.Recognizer
+import io.nyangmeong.smartroutine.recipe.ScreenModel
+import io.nyangmeong.smartroutine.recipe.ScreenStore
+import io.nyangmeong.smartroutine.recipe.ScreenHint
 import io.nyangmeong.smartroutine.recipe.ScreenView
 import io.nyangmeong.smartroutine.recipe.Selector
 import io.nyangmeong.smartroutine.recipe.Stabilizer
@@ -90,7 +93,7 @@ internal class MachineExecution(
                 is Planner.Next.Finished -> return finished(n.state)
                 is Planner.Next.NoPath -> {
                     val why = "${name(current)}에서 목표(${n.goal.joinToString { name(it) }})로 가는 길이 없음" + failedText()
-                    if (!tryAny() && !revealChild() && !skipOptional() && !ai(noPathSituation(n.goal))) throw StepFailed(why + (lastAiFail?.let { " / AI: $it" } ?: ""))
+                    if (!tryAny() && !switchTab(n.goal) && !revealChild() && !skipOptional() && !ai(noPathSituation(n.goal))) throw StepFailed(why + (lastAiFail?.let { " / AI: $it" } ?: ""))
                 }
                 is Planner.Next.Run -> step(n.t, n.milestone, n.path)
             }
@@ -181,6 +184,14 @@ internal class MachineExecution(
     private suspend fun act(t: Transition): Boolean {
         when (val a = t.action) {
             is Action.Tap -> {
+                if (a.target.image != null) {
+                    val p = findImage(t, a.target) ?: return false
+                    if (!service.tapAt(p.first, p.second)) {
+                        note("[${t.id}] 누르기 실패 (그림 자리)")
+                        return false
+                    }
+                    return true
+                }
                 if (t.tryEach) return tryEach(t, a.target)
                 val el = findFor(t, a.target) ?: return false
                 note("찾음: ${el.toLine()}")
@@ -191,6 +202,14 @@ internal class MachineExecution(
                 }
             }
             is Action.LongPress -> {
+                if (a.target.image != null) {
+                    val p = findImage(t, a.target) ?: return false
+                    if (!service.longPressAt(p.first, p.second)) {
+                        note("[${t.id}] 길게 누르기 실패 (그림 자리)")
+                        return false
+                    }
+                    return true
+                }
                 val el = findFor(t, a.target) ?: return false
                 note("찾음: ${el.toLine()}")
                 if (learnHere) foundView = snapshot()
@@ -264,6 +283,78 @@ internal class MachineExecution(
         if (el != null || switchedTo != null) return el
         if (t.swipeToFind) swipeFind(target)?.let { return it }
         note("[${t.id}] 요소를 못 찾음: $target → 이 상태에서는 빼고 다시 고름")
+        return null
+    }
+
+    /**
+     * 그림으로 찾기: 스크린샷에서 [target]의 그림을 찾아 누를 화면 좌표. 기다리며(`scrollToFind`면 아래로 넘기며) 다시 본다.
+     * 그림은 녹화 때 절반 크기 사진에서 잘랐으므로 스크린샷도 절반으로 줄여 비교한다
+     */
+    private suspend fun findImage(t: Transition, target: Selector): Pair<Float, Float>? {
+        val name = target.image ?: return null
+        val f = RecipeRepository.userRecipeDir(service)?.let { java.io.File(it, "img/${m.id}/$name") }
+        val tplBmp = f?.takeIf { it.exists() }?.let { android.graphics.BitmapFactory.decodeFile(it.path) } ?: run {
+            note("[${t.id}] 그림 파일 없음: img/${m.id}/$name")
+            return null
+        }
+        val tpl = io.nyangmeong.smartroutine.screen.ImageMatch.fromArgb(
+            IntArray(tplBmp.width * tplBmp.height).also { tplBmp.getPixels(it, 0, tplBmp.width, 0, 0, tplBmp.width, tplBmp.height) }, tplBmp.width, tplBmp.height,
+        )
+        tplBmp.recycle()
+        val deadline = System.currentTimeMillis() + t.timeoutMs
+        var scrolls = 0
+        var best = -1.0
+        // 애매한 점수(화면이 아직 자리 잡는 중일 수 있음)면 바로 누르지 않고 잠깐 더 보며 더 나은 자리를 기다린다
+        var maybe: Pair<Float, Float>? = null
+        var maybeScore = 0.0
+        var maybeUntil = 0L
+        while (System.currentTimeMillis() < deadline) {
+            waitIfPaused()
+            val shot = service.screenshot()
+            if (shot != null) {
+                val half = android.graphics.Bitmap.createScaledBitmap(shot, shot.width / 2, shot.height / 2, true)
+                if (half !== shot) shot.recycle()
+                val img = io.nyangmeong.smartroutine.screen.ImageMatch.fromArgb(
+                    IntArray(half.width * half.height).also { half.getPixels(it, 0, half.width, 0, 0, half.width, half.height) }, half.width, half.height,
+                )
+                half.recycle()
+                // 실행 팝업 자리는 빼고 찾는다 (사진은 절반 크기)
+                val avoid = service.overlay.bounds?.let { b -> io.nyangmeong.smartroutine.screen.ImageMatch.Box(b.left / 2, b.top / 2, b.width() / 2 + 1, b.height() / 2 + 1) }
+                val hit = io.nyangmeong.smartroutine.screen.ImageMatch.find(img, tpl, avoid = avoid)
+                if (hit != null) best = maxOf(best, hit.score)
+                if (hit != null && hit.score >= IMAGE_MIN_SCORE) {
+                    val ax = target.imageAt?.get(0)?.toFloat() ?: (tpl.w.toFloat())
+                    val ay = target.imageAt?.get(1)?.toFloat() ?: (tpl.h.toFloat())
+                    val x = hit.x * 2 + ax
+                    val y = hit.y * 2 + ay
+                    if (hit.score >= IMAGE_SURE_SCORE) {
+                        note("그림 '$name' 찾음: (${x.toInt()},${y.toInt()}) 점수 ${"%.2f".format(hit.score)}")
+                        return x to y
+                    }
+                    if (hit.score > maybeScore) {
+                        maybe = x to y
+                        maybeScore = hit.score
+                    }
+                    if (maybeUntil == 0L) maybeUntil = System.currentTimeMillis() + IMAGE_SETTLE_MS
+                }
+                maybe?.takeIf { System.currentTimeMillis() >= maybeUntil }?.let { (x, y) ->
+                    note("그림 '$name' 찾음 (애매해서 ${IMAGE_SETTLE_MS}ms 더 봄): (${x.toInt()},${y.toInt()}) 점수 ${"%.2f".format(maybeScore)}")
+                    return x to y
+                }
+            }
+            if (t.scrollToFind && scrolls < 5 && maybe == null) {
+                service.scroll(snapshot().mainScrollable(), forward = true)
+                scrolls++
+                delay(600)
+            } else {
+                delay(if (maybe != null) 200 else 400)
+            }
+        }
+        maybe?.let { (x, y) ->
+            note("그림 '$name' 찾음 (시간 끝, 가장 나은 자리): (${x.toInt()},${y.toInt()}) 점수 ${"%.2f".format(maybeScore)}")
+            return x to y
+        }
+        note("[${t.id}] 그림 '$name'을(를) 못 찾음 (가장 높은 점수 ${"%.2f".format(best)}, 기준 $IMAGE_MIN_SCORE)")
         return null
     }
 
@@ -476,6 +567,7 @@ internal class MachineExecution(
         var moved = false
         val probes = progress.associateWith { probe(it) }
         stab.reset()
+        val arriveStart = System.currentTimeMillis()
         var deadline = System.currentTimeMillis() + t.arriveMs
         var last: Recognizer.Result = Recognizer.Result.Unknown
         var snap = before
@@ -497,6 +589,11 @@ internal class MachineExecution(
                         visit(s, snap)
                         return enter(s, "도착")
                     }
+                    // 예상 상태의 부모인데 이미 다른 탭이 선택돼 있음(앱이 마지막 탭으로 켜짐): 기다려도 안 바뀌니 부모로 두고 탭 바꾸기에 맡김
+                    to.any { Machine.within(it, s.path) } && System.currentTimeMillis() - arriveStart >= OTHER_TAB_WAIT_MS && otherTabOpen(to, s.path, snap) -> {
+                        visit(s, snap)
+                        return enter(s, "도착했지만 다른 탭이 열려 있음 (지금 탭 ${ScreenView.of(snap).selected})")
+                    }
                     // 예상 상태의 부모: 페이지는 왔고 안의 글자가 아직 안 뜸 → 더 기다림
                     to.any { Machine.within(it, s.path) } -> Unit
                     // 조건 없는 끝 상태로 가는 전이: 아는 화면이 보여도 반응으로 끝을 판단한다
@@ -504,6 +601,20 @@ internal class MachineExecution(
                 }
             }
             if (bareFinal != null && bareFinal.sig == null && moved) return assume(t, bareFinal)
+            // 끝 화면이 지나온 화면과 같은 탭이면 목록 내용이 바뀌어 전체 비교 점수가 낮다: 화면이 반응했고 구조(id)가 끝 화면과 같으면 도착
+            // 같은 액티비티의 탭끼리는 공통 id가 많으므로, 누르기 전 화면에 없던 끝 화면 id만 본다
+            if (bareFinal?.sig != null && moved) {
+                val wasThere = SigFeatures.of(ScreenView.of(before), SigFeatures.SALT).toSet()
+                val distinct = bareFinal.sig.f.keys.filter { it.startsWith("id:") && it !in wasThere }
+                if (distinct.size >= 2) {
+                    val now = SigFeatures.of(ScreenView.of(snap), SigFeatures.SALT).toSet()
+                    val sc = distinct.count { it in now }.toFloat() / distinct.size
+                    if (sc >= BARE_FINAL_IDS) {
+                        visit(bareFinal, snap)
+                        return enter(bareFinal, "도착 (끝 화면 구조: 누르기 전에 없던 id ${distinct.size}개 중 ${(sc * 100).toInt()}%)")
+                    }
+                }
+            }
             for ((p, sel) in probes) {
                 if (sel != null && snap.find(sel) != null) {
                     current = p
@@ -544,7 +655,7 @@ internal class MachineExecution(
     /** 끝 상태의 증거: 화면에 보인 요소, 또는 최근에 본 글자. 조건 없는 끝 상태는 녹화 때 끝 화면과 비슷한 정도 */
     private fun evidence(s: MState, snap: ScreenSnapshot): String {
         if (s.isBareFinal && s.sig != null) {
-            val sc = rec.score(s, SigFeatures.of(ScreenView.of(snap), m.id).toSet())
+            val sc = rec.score(s, SigFeatures.of(ScreenView.of(snap), SigFeatures.SALT).toSet())
             return "끝 화면과 비슷함 ${(sc * 100).toInt()}%"
         }
         return s.conds.seen.joinToString(", ") { sel ->
@@ -600,7 +711,14 @@ internal class MachineExecution(
         throw StepFailed("$what 알아보지 못함 (@any 전이 뒤에도)")
     }
 
-    /** [revealChild]를 이미 해 본 상태 (한 실행에 상태마다 한 번) */
+    /** 넘겨야 보일 수 있는 자식 상태 (`seen`으로 가르는 것. 팝업은 넘긴다고 나오지 않는다) */
+    private fun hiddenKids(path: String) =
+        m.allStates.filter { it.path != path && Machine.within(it.path, path) && it.conds.seen.isNotEmpty() && it.conds.popup != true }
+
+    /** 이번 AI가 출발 상태를 떠났다가 왔는지 ([takeoverAt]) */
+    private var aiLeftStart = false
+
+    /** [revealChild]를 이미 해 본 상태 (상태마다 한 번, AI가 화면을 바꾼 뒤엔 다시) */
     private val revealed = HashSet<String>()
 
     /**
@@ -610,8 +728,7 @@ internal class MachineExecution(
      */
     private suspend fun revealChild(): Boolean {
         val cur = m.state(current) ?: return false
-        // 팝업은 넘긴다고 나오지 않는다
-        val kids = m.allStates.filter { it.path != cur.path && Machine.within(it.path, cur.path) && it.conds.seen.isNotEmpty() && it.conds.popup != true }
+        val kids = hiddenKids(cur.path)
         if (kids.isEmpty() || !revealed.add(cur.path)) return false
         val expected = kids.map { it.path }
         note("${name(current)}의 자식 상태(${expected.joinToString { name(it) }})를 찾아 화면을 넘겨 봄")
@@ -627,6 +744,8 @@ internal class MachineExecution(
             if (path != null && path != cur.path && Machine.within(path, cur.path)) {
                 note("넘겨서 찾음 (${i + 1}번): ${name(path)}")
                 current = path
+                // 넘긴 화면이 아직 움직이는 중에 누르면 웹 페이지는 누르기를 버리기도 한다 (갤럭시 스토어 '출석체크하기')
+                delay(REVEAL_STOP_MS)
                 return true
             }
         }
@@ -654,6 +773,53 @@ internal class MachineExecution(
             skipped += skippedNow.map { it.id }
             passed = p
             return true
+        }
+        return false
+    }
+
+    private var tabSwitches = 0
+
+    /** 예상 상태(부모 [parent] 아래)마다 탭 조건이 있고, 지금 선택된 탭이 그중 어느 것과도 겹치지 않음 */
+    private fun otherTabOpen(to: List<String>, parent: String, snap: ScreenSnapshot): Boolean {
+        val have = ScreenView.of(snap).selected.toSet()
+        if (have.isEmpty()) return false
+        return to.filter { Machine.within(it, parent) && it != parent }.all { p ->
+            val want = generateSequence(m.state(p)) { st -> st.parentPath?.takeIf { it != parent }?.let(m::state) }
+                .flatMap { it.conds.selected }.map(ScreenHint::normTab).toSet()
+            want.isNotEmpty() && (want intersect have).isEmpty()
+        }
+    }
+
+    /**
+     * 길이 없는데 목표 상태가 지금과 '선택된 탭'으로만 다르면(앱이 녹화 때와 다른 탭으로 열림 등) 그 탭을 눌러 간다.
+     * 지금 화면에서 선택된 탭과 같은 줄에 있는, 목표 탭 이름의 요소를 누른다. 실행마다 [TAB_SWITCH_MAX]번까지
+     */
+    private suspend fun switchTab(goal: Set<String>): Boolean {
+        if (tabSwitches >= TAB_SWITCH_MAX) return false
+        val snap = snapshot()
+        val v = ScreenView.of(snap)
+        val tabs = snap.elements.filter { it.selected && io.nyangmeong.smartroutine.screen.ScreenPrint.isTabSelection(it.className) }
+        if (tabs.isEmpty()) return false
+        for (g in goal) {
+            // 목표나 그 위 상태 중 탭 조건이 있고 지금 그 안에 있지 않은 것
+            val tabState = generateSequence(m.state(g)) { it.parentPath?.let(m::state) }
+                .firstOrNull { it.conds.selected.isNotEmpty() && !Machine.within(current, it.path) } ?: continue
+            if (!rec.hardMatch(tabState.copy(conds = tabState.conds.copy(selected = emptyList())), tabState.conds.app ?: m.app, v)) continue
+            val want = tabState.conds.selected.map(ScreenHint::normTab).toSet()
+            val have = v.selected.toSet()
+            for (label in want - have) {
+                // 선택된 탭과 같은 줄(세로 가운데가 그 높이 안)에 있는 같은 이름의 요소
+                val el = snap.elements.firstOrNull { e ->
+                    ScreenHint.normTab(e.text.ifBlank { e.desc }.trim()) == label &&
+                        tabs.any { t -> e.bounds.centerY() in t.bounds.top..t.bounds.bottom || t.bounds.centerY() in e.bounds.top..e.bounds.bottom }
+                } ?: continue
+                tabSwitches++
+                note("탭 바꾸기: '$label' 누름 (지금 탭 ${v.selected}, 가야 할 ${name(tabState.path)})")
+                if (!service.tap(el)) continue
+                delay(Transition.DEFAULT_SETTLE)
+                current = recognizeOrFailOnce(listOf(tabState.path), Transition.DEFAULT_ARRIVE) ?: current
+                return true
+            }
         }
         return false
     }
@@ -779,6 +945,7 @@ internal class MachineExecution(
             return false
         }
         aiRuns++
+        aiLeftStart = false
         val start = current
         val startView = ScreenView.of(ScreenReader.snapshot(service))
         retryStart = false
@@ -857,6 +1024,8 @@ internal class MachineExecution(
                 // AI가 같은 자리에서 다시 막히지 않게: 그 상태에서 실패했던 전이는 다시 해 볼 수 있다 (화면이 바뀌었을 수 있음)
                 // 출발 상태로 돌아왔어도 화면이 크게 바뀌었으면(가린 광고를 닫음) 거기서 실패한 전이도 다시
                 failedAt.removeAll { it.second == state && (state != start || retryStart) }
+                // AI가 움직였으면 페이지 내용이 바뀌었을 수 있다 (이벤트 참여 뒤에야 아래에 '출석체크하기'가 생김): 넘겨 찾기를 다시 할 수 있게
+                if (trace.isNotEmpty()) revealed.clear()
                 return true
             }
             is GoalOutcome.Failed -> {
@@ -875,8 +1044,15 @@ internal class MachineExecution(
         val k = rec.recognize(view, finals = false) as? Recognizer.Result.Known ?: return null
         val s = k.state.path
         if (!moved && s == start) return null
+        if (s != start) aiLeftStart = true
+        // AI가 다른 화면에 다녀와(이벤트 참여·동의 등) 출발 상태로 돌아옴: 페이지 내용이 바뀌었을 수 있다.
+        // 넘겨야 보이는 자식이 있는 상태면 상태 머신이 넘겨 찾기부터 다시 한다 (참여 뒤 아래에 생긴 '출석체크하기')
+        if (moved && s == start && aiLeftStart && hiddenKids(s).isNotEmpty()) {
+            handoff = s to passed
+            return "다른 화면에 다녀와 ${name(s)}으로 돌아옴 (넘겨서 다시 찾아봄)"
+        }
         retryStart = moved && s == start &&
-            ScreenPrint.jaccard(SigFeatures.of(startView, m.id).toSet(), SigFeatures.of(view, m.id).toSet()) < Learner.OVERLAY_JACCARD
+            ScreenPrint.jaccard(SigFeatures.of(startView, SigFeatures.SALT).toSet(), SigFeatures.of(view, SigFeatures.SALT).toSet()) < Learner.OVERLAY_JACCARD
         val failedAt = if (retryStart) this.failedAt.filterNot { it.second == s }.toSet() else this.failedAt
         // AI가 지금 이정표의 일을 대신 해서 그 도착 상태에 옴 (바뀐 버튼 글자를 누름 등) → 그 이정표는 지난 것으로
         val cur = planner.milestones.getOrNull(passed)
@@ -919,7 +1095,7 @@ internal class MachineExecution(
     /** 확실한 방문: 예상한 도착 상태가 인식됨. sig가 있는 상태만 센다 */
     private fun visit(s: MState, snap: ScreenSnapshot) {
         if (s.sig == null) return
-        visits.getOrPut(s.path) { mutableListOf() } += SigFeatures.of(ScreenView.of(snap), m.id)
+        visits.getOrPut(s.path) { mutableListOf() } += SigFeatures.of(ScreenView.of(snap), SigFeatures.SALT)
     }
 
     override fun afterSuccess() {
@@ -931,7 +1107,7 @@ internal class MachineExecution(
             traces.clear()
         }
         for ((trace, ms) in traces) {
-            val r = Learner.learnPath(mm, trace, m.id, ms)
+            val r = Learner.learnPath(mm, trace, SigFeatures.SALT, ms)
             mm = r.machine
             changes += r.changes
         }
@@ -946,12 +1122,12 @@ internal class MachineExecution(
         // 추정 성공이어도: 진행 상태 화면은 다음 동작의 요소를 찾은 화면이고, 끝 화면은 사람이 정한 길의 끝이다
         val learnedStates = mutableListOf<String>()
         for ((path, v) in progressViews) {
-            val next = Learner.learnProgress(mm, path, v, m.id)
+            val next = Learner.learnProgress(mm, path, v, SigFeatures.SALT)
             if (next != mm) learnedStates += path
             mm = next
         }
         m.state(current)?.takeIf { it.isBareFinal && it.sig == null }?.let { end ->
-            val next = Learner.learnProgress(mm, end.path, ScreenView.of(snapshot()), m.id)
+            val next = Learner.learnProgress(mm, end.path, ScreenView.of(snapshot()), SigFeatures.SALT)
             if (next != mm) learnedStates += end.path
             mm = next
         }
@@ -970,7 +1146,17 @@ internal class MachineExecution(
             // 내장 레시피: 사용 기록·특징만으로는 사본을 만들지 않는다(앱 업데이트로 바뀐 내장본을 가리지 않게).
             // AI가 찾은 길은 사용자 폴더에 같은 id로 저장해 다음부터 쓴다
             if (!learnedPath) {
-                note("내장 레시피라 사용 기록·화면 특징은 저장하지 않음")
+                // 화면 특징은 앱별 화면 모델에 저장한다(내장 레시피 파일은 그대로). 사용 기록은 남기지 않는다
+                runCatching { ScreenStore.absorb(service.applicationContext, mm, ScreenModel.Mode.UPDATE) }.fold(
+                    onSuccess = { apps ->
+                        note(if (apps.isEmpty()) "내장 레시피: 저장할 화면 특징 없음 (사용 기록은 저장하지 않음)" else "내장 레시피: 화면 특징을 화면 모델에 저장 (${apps.joinToString()})")
+                    },
+                    onFailure = {
+                        SrLog.e(TAG, "[$runId] 화면 모델 저장 실패", it)
+                        note("화면 모델 저장 실패: ${it.message}")
+                        Notifier.info(service.applicationContext, "화면 특징 저장 실패: ${m.name}", it.message ?: it.javaClass.simpleName)
+                    },
+                )
                 return
             }
             runCatching { RecipeRepository.save(service.applicationContext, m.id, MachineJson.write(mm), backup = false) }.fold(
@@ -986,7 +1172,7 @@ internal class MachineExecution(
             )
             return
         }
-        RecipeRepository.saveMachine(file, mm).fold(
+        RecipeRepository.saveMachine(service.applicationContext, file, mm).fold(
             onSuccess = {
                 note("레시피에 저장 (사용 기록" + (if (learnedPath) ", AI가 찾은 길" else "") + (if (visits.isNotEmpty() || learnedStates.isNotEmpty()) ", 화면 특징" else "") + ")")
                 if (learnedPath) Notifier.info(service.applicationContext, "레시피를 고쳤습니다: ${m.name}", changes.joinToString("\n"))
@@ -1006,10 +1192,22 @@ internal class MachineExecution(
         /** 자식 상태를 찾아 넘기는 최대 번수와, 넘긴 뒤 기다림 */
         private const val REVEAL_SCROLLS = 4
         private const val REVEAL_SETTLE_MS = 800L
+        private const val REVEAL_STOP_MS = 1_000L
         /** 차례로 누르기 최대 횟수 (HoYoLAB 게임 10개쯤: 끝에서 끝까지 두 번 가도 됨) */
         private const val TRY_EACH_MAX = 30
         /** 옆으로 넘기며 찾기: 가로 목록 하나를 넘기는 최대 번수 */
         private const val SWIPE_FIND_MAX = 8
+        /** 실행 한 번에 탭 바꾸기 최대 번수 */
+        private const val TAB_SWITCH_MAX = 3
+        /** 예상 탭의 부모 화면에 다른 탭이 열려 있을 때 앱이 탭을 스스로 바꾸길 기다리는 시간(켜질 때 잠깐 예전 탭이 보임) */
+        private const val OTHER_TAB_WAIT_MS = 3_000L
+        /** 조건 없는 끝 상태를 화면 구조(id)만으로 알아보는 기준 */
+        private const val BARE_FINAL_IDS = 0.9f
+        /** 그림 찾기 점수(정규화 상관) 기준 */
+        private const val IMAGE_MIN_SCORE = 0.8
+        /** 이 점수 이상이면 바로 누름. 그 아래(애매)면 [IMAGE_SETTLE_MS] 더 보고 가장 나은 자리 */
+        private const val IMAGE_SURE_SCORE = 0.9
+        private const val IMAGE_SETTLE_MS = 1_000L
         /** 차례로 누르기 지도를 저장하는 전이 키 (화면 → 몇 번째(0부터) → 결과 화면) */
         private const val EACH_MAP = "_eachMap"
     }

@@ -100,11 +100,19 @@ data class Selector(
     val className: String? = null,
     val index: Int = 0,
     val near: Selector? = null,
+    /**
+     * 그림으로 찾기: 레시피 그림 폴더(`recipes/img/<레시피 id>/`)의 파일 이름. 화면 읽기로는 이름이 없는 것(그림만 있는 버튼,
+     * 게임 화면)을 녹화 때 사진에서 잘라 둔 것. 실행 때 스크린샷에서 이 그림을 찾아 [imageAt] 자리를 누른다
+     */
+    val image: String? = null,
+    /** 그림 안에서 누를 자리 (그림 왼쪽 위부터 화면 px). 없으면 가운데 */
+    val imageAt: List<Int>? = null,
 ) {
-    fun isEmpty() = textAny.isEmpty() && textContains.isEmpty() && resourceId == null && className == null
+    fun isEmpty() = textAny.isEmpty() && textContains.isEmpty() && resourceId == null && className == null && image == null
 
-    /** 요소 하나가 맞는지 ([index]는 보지 않음). 화면 읽기와 상태 인식이 같이 쓴다 */
+    /** 요소 하나가 맞는지 ([index]는 보지 않음). 화면 읽기와 상태 인식이 같이 쓴다. 그림 조건은 요소로 맞추지 않는다 */
     fun matches(text: String, desc: String, id: String, cls: String): Boolean {
+        if (image != null) return false
         if (textAny.isNotEmpty()) {
             val t = text.trim()
             val d = desc.trim()
@@ -124,7 +132,7 @@ data class Selector(
      * id나 class 조건이 있으면 글자만으로는 판단할 수 없으므로 false.
      */
     fun matchesText(s: String): Boolean {
-        if (resourceId != null || className != null) return false
+        if (resourceId != null || className != null || image != null) return false
         if (textAny.isEmpty() && textContains.isEmpty()) return false
         val t = s.trim()
         if (textAny.isNotEmpty() && textAny.none { it.trim() == t }) return false
@@ -140,6 +148,8 @@ data class Selector(
         className?.let { put("className", it) }
         if (index != 0) put("index", index)
         near?.let { n -> put("near", if (n.textAny.size == 1 && n.textContains.isEmpty() && n.resourceId == null && n.className == null && n.index == 0 && n.near == null) n.textAny[0] else n.toJson()) }
+        image?.let { put("image", it) }
+        imageAt?.let { put("imageAt", JSONArray(it)) }
     }
 
     companion object {
@@ -184,6 +194,8 @@ data class Selector(
                     is JSONObject -> fromJson(n)
                     else -> throw RecipeFormatException("near는 글자나 찾기 조건")
                 },
+                image = o.optString("image").ifBlank { null },
+                imageAt = o.optJSONArray("imageAt")?.let { a -> (0 until a.length()).map { a.getInt(it) } }?.takeIf { it.size == 2 },
             )
             if (s.isEmpty()) throw RecipeFormatException("target에 조건이 하나도 없음")
             return s
@@ -197,6 +209,7 @@ data class Selector(
         className?.let { add("class='$it'") }
         if (index != 0) add("index=$index")
         near?.let { add("near=$it") }
+        image?.let { add("image='$it'") }
     }.joinToString(", ", "{", "}")
 }
 

@@ -36,9 +36,9 @@ object AiRecovery : GoalRecovery {
     private class Cand(val key: String, val element: UiElement, val label: String, val labelEl: UiElement, val clickable: Boolean)
 
     /** 이 레시피에 쓸 AI (앱 설정 + 레시피 설정). 쓸 수 없으면 이유 */
-    private class Engines(val settings: AiSettings.Values, val useLocal: Boolean, val useCloud: Boolean, val desc: String)
+    internal class Engines(val settings: AiSettings.Values, val useLocal: Boolean, val useCloud: Boolean, val desc: String)
 
-    private fun engines(context: android.content.Context, recipe: Machine): Pair<Engines?, String?> {
+    internal fun engines(context: android.content.Context, recipe: Machine): Pair<Engines?, String?> {
         val settings = AiSettings.load(context)
         if (!settings.enabled) return null to "AI 복구 꺼짐 (앱 설정)"
         val mode = recipe.ai ?: settings.mode

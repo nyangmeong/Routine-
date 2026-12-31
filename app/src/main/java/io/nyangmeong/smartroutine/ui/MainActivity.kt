@@ -524,7 +524,7 @@ class MainActivity : ComponentActivity() {
         IconTextButton(Icons.Filled.Record, "녹화 시작", onClick = { startRecording() }, modifier = Modifier.fillMaxWidth())
         Hint(
             "누르면 홈으로 갑니다. 앱을 열고 평소처럼 누른 뒤, 화면 오른쪽 아래 팝업의 ✓로 저장합니다(✕ 취소). " +
-                "기록되지 않은 누르기(메뉴 항목 등)가 있으면 화면 카드로 무엇을 눌렀는지 묻습니다.",
+                "클릭 신호가 없는 누르기(메뉴 항목 등)는 터치 직접 감지가 켜져 있으면 손가락이 닿은 자리로 알아내고, 꺼져 있으면 화면 카드로 묻습니다.",
         )
         Hint("녹화 때만 우연히 나온 화면(안내 등)의 단계는 다음 실행에서 그 화면이 안 나오면 건너뜁니다.")
         Hint("이름 없는 카드(재생목록 등)는 편집 화면에서 앱 실행 단계에 링크를 넣는 편이 확실합니다.")
@@ -534,8 +534,8 @@ class MainActivity : ComponentActivity() {
                 Column(Modifier.weight(1f)) {
                     Text("터치 직접 감지 (시험)")
                     Text(
-                        "녹화하는 동안 손가락이 닿은 자리를 직접 봅니다. 클릭 신호를 안 보내는 앱 대비. 지금은 로그(SR/Recorder)만 남깁니다. " +
-                            "녹화 중 터치가 이상하면 끄세요",
+                        "녹화하는 동안 손가락이 닿은 자리를 직접 봅니다. 클릭 신호를 안 보내는 누르기를 카드 없이 알아내고, 이름 없는 아이콘은 그림으로 기록합니다. " +
+                            "Shizuku가 켜져 있으면 화면 동영상과 손가락 경로도 씁니다. 녹화 중 터치가 이상하면 끄세요",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

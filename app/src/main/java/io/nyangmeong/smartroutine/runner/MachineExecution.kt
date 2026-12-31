@@ -2,6 +2,7 @@ package io.nyangmeong.smartroutine.runner
 
 import io.nyangmeong.smartroutine.SrLog
 import io.nyangmeong.smartroutine.ai.AiSettings
+import io.nyangmeong.smartroutine.ai.ScreenJudge
 import io.nyangmeong.smartroutine.recipe.Action
 import io.nyangmeong.smartroutine.recipe.Learner
 import io.nyangmeong.smartroutine.recipe.RecipeRepository
@@ -9,12 +10,14 @@ import io.nyangmeong.smartroutine.recipe.SeenScreen
 import io.nyangmeong.smartroutine.recipe.SigFeatures
 import io.nyangmeong.smartroutine.recipe.TraceStep
 import io.nyangmeong.smartroutine.recipe.FinalKind
+import io.nyangmeong.smartroutine.recipe.FrameMatch
 import io.nyangmeong.smartroutine.recipe.MState
 import io.nyangmeong.smartroutine.recipe.Machine
 import io.nyangmeong.smartroutine.recipe.MachineJson
 import io.nyangmeong.smartroutine.recipe.Planner
 import io.nyangmeong.smartroutine.recipe.Recognizer
 import io.nyangmeong.smartroutine.recipe.ScreenModel
+import io.nyangmeong.smartroutine.recipe.ScreenSamples
 import io.nyangmeong.smartroutine.recipe.ScreenStore
 import io.nyangmeong.smartroutine.recipe.ScreenHint
 import io.nyangmeong.smartroutine.recipe.ScreenView
@@ -31,6 +34,8 @@ import io.nyangmeong.smartroutine.service.RoutineAccessibilityService
 import kotlinx.coroutines.CancellationException
 import org.json.JSONObject
 import kotlinx.coroutines.delay
+import android.graphics.Bitmap
+import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -71,7 +76,7 @@ internal class MachineExecution(
     private val traces = mutableListOf<Pair<List<TraceStep>, Transition?>>()
 
     /** 확실한 방문의 화면 특징 (sig 세기) */
-    private val visits = HashMap<String, MutableList<Collection<String>>>()
+    private val visits = HashMap<String, MutableList<SigFeatures.Seen>>()
     /** 차례로 누르기 지도: 찾기 조건의 id → (화면 → (몇 번째 → 결과 화면)). 파일의 `_eachMap`에서 읽고, 성공하면 저장 */
     private val eachMaps = HashMap<String, HashMap<String, HashMap<Int, String>>>()
 
@@ -575,7 +580,8 @@ internal class MachineExecution(
             deadline += waitIfPaused()
             snap = snapshot()
             if (!moved && reacted(t, before, snap)) moved = true
-            val r = recognize(snap, to)
+            val r = recognizeSure(snap, to)
+            deadline += judgeTime()
             last = r
             val ok = stab.feed(r, System.currentTimeMillis())
             if (ok is Recognizer.Result.Known) {
@@ -693,7 +699,8 @@ internal class MachineExecution(
             var last: Recognizer.Result = Recognizer.Result.Unknown
             while (System.currentTimeMillis() <= deadline) {
                 deadline += waitIfPaused()
-                val r = recognize(snapshot(), expected)
+                val r = recognizeSure(snapshot(), expected)
+                deadline += judgeTime()
                 last = r
                 val ok = stab.feed(r, System.currentTimeMillis())
                 if (ok is Recognizer.Result.Known) {
@@ -853,9 +860,11 @@ internal class MachineExecution(
 
     private suspend fun recognizeOrFailOnce(expected: List<String>, timeoutMs: Long): String? {
         stab.reset()
-        val deadline = System.currentTimeMillis() + timeoutMs
+        var deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() <= deadline) {
-            val ok = stab.feed(recognize(snapshot(), expected), System.currentTimeMillis())
+            val r = recognizeSure(snapshot(), expected)
+            deadline += judgeTime()
+            val ok = stab.feed(r, System.currentTimeMillis())
             if (ok is Recognizer.Result.Known) return ok.state.path.also { note("인식: ${name(it)}") }
             delay(POLL_MS)
         }
@@ -864,6 +873,102 @@ internal class MachineExecution(
 
     private fun recognize(snap: ScreenSnapshot, expected: List<String>): Recognizer.Result =
         rec.recognize(ScreenView.of(snap), expected, finals = passed >= planner.milestones.size) { sel, ms -> recentMatch(sel, ms) != null }
+
+    /** [recognize]가 애매하면 그림으로 가려 본다 ([byImage]) */
+    private suspend fun recognizeSure(snap: ScreenSnapshot, expected: List<String>): Recognizer.Result {
+        val r = recognize(snap, expected)
+        return if (r is Recognizer.Result.Ambiguous) byImage(r, snap) else r
+    }
+
+    /** 화면 이름 → 그림 비교용 표본 (실행 동안 한 번 읽음) */
+    private val matchSamples = HashMap<String, List<FrameMatch.Sample>>()
+
+    /** 마지막 그림 판정: 애매한 후보 묶음+화면, 시각, 결과. 같으면 [IMAGE_REUSE_MS] 동안 다시 찍지 않음 */
+    private var lastImage: Triple<String, Long, Recognizer.Result>? = null
+
+    /**
+     * 애매함(같은 깊이 후보 여럿)을 그림으로 가른다: 후보마다 화면 표본 사진과 지금 화면을 틀 영역에서 비교([FrameMatch]).
+     * 가장 비슷한 것이 기준 이상이고 둘째와 차이가 나면 그 상태. 후보 중 표본 사진이 없는 것이 있으면 못 가름(그대로 애매함)
+     */
+    private suspend fun byImage(r: Recognizer.Result.Ambiguous, snap: ScreenSnapshot): Recognizer.Result {
+        // 같은 후보 묶음이라도 화면 특징이 바뀌었으면 다시 찍는다
+        val key = r.key + "|" + SigFeatures.of(ScreenView.of(snap), SigFeatures.SALT).sorted().hashCode()
+        val now = System.currentTimeMillis()
+        lastImage?.let { (k, at, res) -> if (k == key && now - at < IMAGE_REUSE_MS) return res }
+        val ctx = service.applicationContext
+        val byState = r.states.associateWith { s ->
+            val app = ScreenModel.appOf(m, s)
+            val sk = sampleKeys[s.path]
+            if (app == null || sk == null) emptyList() else matchSamples.getOrPut("$app/$sk") { ScreenSamples.forMatch(ctx, app, sk) }
+        }
+        val missing = byState.filterValues { it.isEmpty() }.keys
+        if (missing.isNotEmpty()) {
+            lastImage = Triple(key, now, r)
+            if (noSampleNoted.add(r.key)) note("애매함을 그림으로 못 가름: 화면 표본 사진 없음 (${missing.joinToString { name(it.path) }})")
+            return r
+        }
+        val shot = captureScreenshot()
+        if (shot == null) {
+            lastImage = Triple(key, now, r)
+            note("애매함을 그림으로 못 가름: 스크린샷 실패")
+            return r
+        }
+        val cur = FrameMatch.grid(ScreenSamples.lum(shot))
+        val scores = FrameMatch.scores(cur, byState.mapKeys { it.key.path })
+        val picked = FrameMatch.pick(scores)
+        val text = scores.entries.sortedByDescending { it.value }.joinToString { "${name(it.key)} ${"%.2f".format(it.value)}" }
+        var res: Recognizer.Result = picked?.let { p -> m.state(p)?.let { Recognizer.Result.Known(it, scores.getValue(p)) } } ?: r
+        note(if (res is Recognizer.Result.Known) "애매함을 그림으로 가름: ${name(res.state.path)} ($text)" else "애매함을 그림으로 못 가름 ($text)")
+        if (res !is Recognizer.Result.Known) res = byJudge(r, snap, shot)
+        lastImage = Triple(key, System.currentTimeMillis(), res)
+        return res
+    }
+
+    /** 표본이 없어 못 가른다고 이미 적은 애매함 (같은 말을 되풀이하지 않게) */
+    private val noSampleNoted = HashSet<String>()
+
+    /** 이번 실행에서 AI 화면 판정을 부른 횟수 */
+    private var judges = 0
+
+    /** AI 판정에 쓴 시간 (기다리는 쪽이 제한 시간에 더한다, [judgeTime]) */
+    private var judgeSpentMs = 0L
+
+    /** 지난번 이후 AI 판정에 쓴 시간을 돌려주고 비운다 */
+    private fun judgeTime(): Long = judgeSpentMs.also { judgeSpentMs = 0 }
+
+    /**
+     * 그림 비교로도 못 가른 애매함을 AI에게 묻는다 ([ScreenJudge]). 실행당 [JUDGE_MAX]번.
+     * 답한 상태는 지금 화면을 그 화면의 표본으로 남겨(성공하면 씀) 다음엔 그림 비교로 가를 수 있게 한다
+     */
+    private suspend fun byJudge(r: Recognizer.Result.Ambiguous, snap: ScreenSnapshot, shot: Bitmap): Recognizer.Result {
+        if (judges >= JUDGE_MAX) return r
+        val ctx = service.applicationContext
+        val opts = r.states.mapNotNull { s ->
+            val app = ScreenModel.appOf(m, s) ?: return@mapNotNull null
+            val sk = sampleKeys[s.path] ?: return@mapNotNull null
+            ScreenSamples.latestPhoto(ctx, app, sk)?.let { s to it }
+        }
+        if (opts.size != r.states.size) return r
+        judges++
+        val t = System.currentTimeMillis()
+        val a = ScreenJudge.judge(ctx, m, shot, opts.map { (s, b) -> s.path to b }, ::note)
+        judgeSpentMs += System.currentTimeMillis() - t
+        return when (a) {
+            is ScreenJudge.Answer.Picked -> {
+                val s = opts[a.index].first
+                note("애매함을 AI로 가름 (${a.how}): ${name(s.path)}")
+                val app = ScreenModel.appOf(m, s)
+                if (app != null && sampleKeys[s.path] != null && samples.none { it.path == s.path }) {
+                    samples += Sample(s.path, app, snap.activity, snap.popup, ScreenSamples.nodes(snap), shot, shot.width, shot.height)
+                }
+                Recognizer.Result.Known(s, 1f)
+            }
+            is ScreenJudge.Answer.NoPick -> {
+                note("애매함을 AI로도 못 가름: ${a.why}")
+                r
+            }
+        }
+    }
 
     /** 화면을 읽고 기록 (본 글자, 사용자 전환, 화면 이력·맴돎) */
     private fun snapshot(): ScreenSnapshot {
@@ -1052,7 +1157,7 @@ internal class MachineExecution(
             return "다른 화면에 다녀와 ${name(s)}으로 돌아옴 (넘겨서 다시 찾아봄)"
         }
         retryStart = moved && s == start &&
-            ScreenPrint.jaccard(SigFeatures.of(startView, SigFeatures.SALT).toSet(), SigFeatures.of(view, SigFeatures.SALT).toSet()) < Learner.OVERLAY_JACCARD
+            ScreenPrint.jaccard(SigFeatures.frame(startView, SigFeatures.SALT).toSet(), SigFeatures.frame(view, SigFeatures.SALT).toSet()) < Learner.OVERLAY_JACCARD
         val failedAt = if (retryStart) this.failedAt.filterNot { it.second == s }.toSet() else this.failedAt
         // AI가 지금 이정표의 일을 대신 해서 그 도착 상태에 옴 (바뀐 버튼 글자를 누름 등) → 그 이정표는 지난 것으로
         val cur = planner.milestones.getOrNull(passed)
@@ -1092,13 +1197,56 @@ internal class MachineExecution(
 
     // ── 배우기 ──
 
-    /** 확실한 방문: 예상한 도착 상태가 인식됨. sig가 있는 상태만 센다 */
-    private fun visit(s: MState, snap: ScreenSnapshot) {
-        if (s.sig == null) return
-        visits.getOrPut(s.path) { mutableListOf() } += SigFeatures.of(ScreenView.of(snap), SigFeatures.SALT)
+    /** 확실한 방문: 예상한 도착 상태가 인식됨. 특징은 sig가 있는 상태만 센다. 표본이 모자란 화면이면 트리·사진을 모아 둔다(성공하면 씀) */
+    private suspend fun visit(s: MState, snap: ScreenSnapshot) {
+        // 표본은 sig 없는 상태(내장 레시피처럼 조건으로만 알아보는 화면)도 남긴다: 애매할 때 그림으로 가르는 데 쓴다
+        if (s.sig != null) visits.getOrPut(s.path) { mutableListOf() } += SigFeatures.Seen.of(ScreenView.of(snap), SigFeatures.SALT)
+        sample(s, snap)
+    }
+
+    private class Sample(val path: String, val app: String, val activity: String?, val popup: Boolean, val nodes: List<ScreenSamples.Node>, val photo: Bitmap?, val w: Int, val h: Int)
+
+    private val samples = mutableListOf<Sample>()
+
+    /** 실행 시작 때의 상태 경로 → 화면 모델의 화면 이름 */
+    private val sampleKeys: Map<String, String> by lazy { ScreenSamples.keys(service.applicationContext, m) }
+
+    private suspend fun sample(s: MState, snap: ScreenSnapshot) {
+        if (samples.any { it.path == s.path }) return
+        val app = ScreenModel.appOf(m, s) ?: return
+        val key = sampleKeys[s.path] ?: return
+        if (!ScreenSamples.wanted(service.applicationContext, app, key)) return
+        val photo = captureScreenshot()
+        if (photo == null) note("화면 표본: 사진을 찍지 못해 트리만 (${name(s.path)})")
+        val dm = service.resources.displayMetrics
+        samples += Sample(s.path, app, snap.activity, snap.popup, ScreenSamples.nodes(snap), photo, photo?.width ?: dm.widthPixels, photo?.height ?: dm.heightPixels)
+    }
+
+    /** 모아 둔 표본을 화면 모델의 화면 이름으로 쓴다. 저장 뒤 이름이 바뀌었으면 users로 다시 찾음 */
+    private fun writeSamples() {
+        if (samples.isEmpty()) return
+        val ctx = service.applicationContext
+        val keys = runCatching { ScreenSamples.keys(ctx, m) }.getOrElse { sampleKeys }
+        val done = mutableListOf<String>()
+        for (x in samples) {
+            val key = keys[x.path] ?: sampleKeys[x.path] ?: continue
+            try {
+                done += ScreenSamples.write(ctx, x.app, key, x.activity, x.popup, x.nodes, x.photo, x.w, x.h)
+            } catch (e: IOException) {
+                SrLog.e(TAG, "[$runId] 화면 표본 저장 실패: $key", e)
+                note("화면 표본 저장 실패: ${e.message}")
+                Notifier.info(ctx, "화면 표본 저장 실패: ${m.name}", e.message ?: e.javaClass.simpleName)
+            }
+        }
+        if (done.isNotEmpty()) note("화면 표본 저장: " + done.joinToString())
     }
 
     override fun afterSuccess() {
+        saveLearned()
+        writeSamples()
+    }
+
+    private fun saveLearned() {
         var mm = m
         val changes = mutableListOf<String>()
         // 끝을 확인하지 못한 성공(추정)에서는 AI가 찾은 길을 배우지 않는다: 엉뚱한 곳을 눌러 화면만 바뀐 것일 수 있다
@@ -1117,7 +1265,7 @@ internal class MachineExecution(
             mm = m
         }
         mm = Learner.stats(mm, uses, fails, SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date()), skipped)
-        mm = Learner.sigs(mm, visits)
+        mm = Learner.sigsSeen(mm, visits)
         // 템플릿으로 넣은 단계 뒤의 모르는 화면, 확인 글자 없는 끝(`완료`): 이번에 본 화면으로 채운다 (녹화가 상태를 만드는 것과 같이).
         // 추정 성공이어도: 진행 상태 화면은 다음 동작의 요소를 찾은 화면이고, 끝 화면은 사람이 정한 길의 끝이다
         val learnedStates = mutableListOf<String>()
@@ -1147,7 +1295,7 @@ internal class MachineExecution(
             // AI가 찾은 길은 사용자 폴더에 같은 id로 저장해 다음부터 쓴다
             if (!learnedPath) {
                 // 화면 특징은 앱별 화면 모델에 저장한다(내장 레시피 파일은 그대로). 사용 기록은 남기지 않는다
-                runCatching { ScreenStore.absorb(service.applicationContext, mm, ScreenModel.Mode.UPDATE) }.fold(
+                runCatching { ScreenStore.store(service.applicationContext, mm, ScreenModel.Mode.UPDATE).models.map { it.pkg } }.fold(
                     onSuccess = { apps ->
                         note(if (apps.isEmpty()) "내장 레시피: 저장할 화면 특징 없음 (사용 기록은 저장하지 않음)" else "내장 레시피: 화면 특징을 화면 모델에 저장 (${apps.joinToString()})")
                     },
@@ -1186,6 +1334,12 @@ internal class MachineExecution(
     }
 
     companion object {
+        /** 실행당 AI 화면 판정 횟수 */
+        private const val JUDGE_MAX = 2
+
+        /** 같은 애매함의 그림 판정을 다시 쓰는 시간 (스크린샷은 1초에 1장) */
+        private const val IMAGE_REUSE_MS = 3_000L
+
         /** 앱 실행·링크 열기는 첫 화면까지 오래 걸릴 수 있다 */
         private const val LAUNCH_MS = 15_000L
 

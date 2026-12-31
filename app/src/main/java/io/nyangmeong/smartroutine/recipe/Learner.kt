@@ -36,8 +36,8 @@ object Learner {
         fun key(s0: SeenScreen): String {
             val s = refine(m, s0)
             s.state?.let { return "S:$it" }
-            val f = SigFeatures.of(s.view, salt).toSet()
-            val i = unknowns.indexOfFirst { u -> sameStructure(u.view, s.view) && ScreenPrint.jaccard(SigFeatures.of(u.view, salt).toSet(), f) >= 0.5f }
+            val f = SigFeatures.frame(s.view, salt).toSet()
+            val i = unknowns.indexOfFirst { u -> sameStructure(u.view, s.view) && ScreenPrint.jaccard(SigFeatures.frame(u.view, salt).toSet(), f) >= 0.5f }
             if (i >= 0) return "U:$i"
             unknowns += s
             return "U:${unknowns.lastIndex}"
@@ -147,8 +147,8 @@ object Learner {
             if (st.action == BACK || st.action == SCROLL || st.action == SWIPE) continue
             val a = refine(m, st.from).state ?: continue
             if (refine(m, st.to).state != a) continue
-            val fa = SigFeatures.of(st.from.view, salt).toSet()
-            val fb = SigFeatures.of(st.to.view, salt).toSet()
+            val fa = SigFeatures.frame(st.from.view, salt).toSet()
+            val fb = SigFeatures.frame(st.to.view, salt).toSet()
             if (ScreenPrint.jaccard(fa, fb) >= OVERLAY_JACCARD) continue
             val cover = st.from.copy(state = null)
             out[i] = st.copy(from = cover)
@@ -200,7 +200,7 @@ object Learner {
         }
         // 부모가 이미 조건으로 가진 것(선택된 탭, 제목)과 부모의 특징은 구분에 쓸모없다
         val parentFeats = lineage.flatMap { p -> p.sig?.f?.keys.orEmpty() + (p.conds.selected + listOfNotNull(p.conds.heading)).map { "t:$it" } }.toSet()
-        val feats = SigFeatures.of(v, salt).filter { it !in parentFeats }
+        val feats = SigFeatures.frame(v, salt).filter { it !in parentFeats }
         if (conds.isEmpty() && feats.isEmpty()) return null
         if (siblings.any { it.conds == conds } && feats.isEmpty()) return null
         val base = s.name.replace('/', '／').let { if (it.startsWith("@")) "＠" + it.drop(1) else it }.ifBlank { "화면" }
@@ -224,7 +224,7 @@ object Learner {
         if (!s.conds.isEmpty() || s.sig != null) return m
         val lineage = generateSequence(s.parentPath?.let(m::state)) { p -> p.parentPath?.let(m::state) }.toList()
         val parentFeats = lineage.flatMap { p -> p.sig?.f?.keys.orEmpty() + (p.conds.selected + listOfNotNull(p.conds.heading)).map { "t:$it" } }.toSet()
-        val feats = SigFeatures.of(v, salt).filter { it !in parentFeats }
+        val feats = SigFeatures.frame(v, salt).filter { it !in parentFeats }
         val filled = if (s.final != null) {
             if (feats.isEmpty()) return m
             s.copy(sig = Sig.first(feats))
@@ -269,14 +269,18 @@ object Learner {
         })
 
     /** 확실한 방문마다 특징 세기. sig가 있는 상태만 (사람이 쓴 상태에 해시를 넣지 않는다) */
-    fun sigs(m: Machine, visits: Map<String, List<Collection<String>>>): Machine {
+    fun sigs(m: Machine, visits: Map<String, List<Collection<String>>>): Machine =
+        sigsSeen(m, visits.mapValues { (_, l) -> l.map { SigFeatures.Seen(it, it) } })
+
+    /** [sigs]와 같고, 새로 넣는 특징은 화면 틀만 ([SigFeatures.Seen.frame]) */
+    fun sigsSeen(m: Machine, visits: Map<String, List<SigFeatures.Seen>>): Machine {
         if (visits.isEmpty()) return m
         fun upd(s: MState): MState {
             val sig = s.sig
             val v = visits[s.path]
             // 이미 굳은 조건(seen)인 글자·id는 세지 않는다. [조건으로] 올린 특징이 다음 방문에 후보로 되살아나지 않게
             val cond = conditionFeatures(s)
-            val s2 = if (sig != null && !v.isNullOrEmpty()) s.copy(sig = v.fold(sig) { g, f -> g.observe(f.filterNot { it in cond }) }) else s
+            val s2 = if (sig != null && !v.isNullOrEmpty()) s.copy(sig = v.fold(sig) { g, f -> g.observe(f.all.filterNot { it in cond }, f.frame.filterNot { it in cond }) }) else s
             return s2.copy(children = s2.children.map(::upd))
         }
         return m.copy(states = m.states.map(::upd))

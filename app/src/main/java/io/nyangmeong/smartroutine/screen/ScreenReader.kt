@@ -44,6 +44,37 @@ data class UiElement(
     }
 }
 
+/**
+ * 되풀이되는 목록 찾기. 목록 = 넘길 수 있고, 목록 클래스(RecyclerView·ListView·GridView)이거나 바로 아래 자식 셋 이상이
+ * 같은 모양(클래스·id)인 요소. 화면 전체를 넘기는 ScrollView·웹 화면은 자식 모양이 제각각이라 목록이 아니다
+ */
+object ListScan {
+    /** [parent]: 부모 번호(목록에서의 위치, 없으면 -1) */
+    data class Node(val parent: Int, val cls: String, val id: String, val scrollable: Boolean)
+
+    private val LIST_CLASSES = setOf("RecyclerView", "ListView", "GridView", "AbsListView")
+    private const val MIN_SAME = 3
+
+    /** 목록 아래(자손)에 있는 노드 번호 */
+    fun inside(nodes: List<Node>): Set<Int> {
+        val children = nodes.indices.groupBy { nodes[it].parent }
+        val lists = nodes.indices.filter { i ->
+            val n = nodes[i]
+            n.scrollable && (n.cls.substringAfterLast('.') in LIST_CLASSES ||
+                (children[i].orEmpty().groupingBy { nodes[it].cls to nodes[it].id }.eachCount().values.maxOrNull() ?: 0) >= MIN_SAME)
+        }.toSet()
+        if (lists.isEmpty()) return emptySet()
+        val memo = HashMap<Int, Boolean>()
+        fun under(i: Int): Boolean {
+            val p = nodes[i].parent
+            if (p !in nodes.indices) return false
+            memo[i]?.let { return it }
+            return (p in lists || under(p)).also { memo[i] = it }
+        }
+        return nodes.indices.filter(::under).toSet()
+    }
+}
+
 /** 한 시점의 화면 상태 */
 data class ScreenSnapshot(
     val foregroundPackage: String?,
@@ -59,6 +90,9 @@ data class ScreenSnapshot(
     fun meaningful(): List<UiElement> = elements.filter {
         it.text.isNotEmpty() || it.desc.isNotEmpty() || it.resourceId.isNotEmpty() || it.clickable || it.scrollable
     }
+
+    /** 되풀이되는 목록(컬렉션) 안 요소의 번호 ([ListScan]) */
+    fun inCollection(): Set<Int> = ListScan.inside(elements.map { ListScan.Node(it.parent, it.className, it.resourceId, it.scrollable) })
 
     fun toDumpText(): String = buildString {
         append("foreground=").append(foregroundPackage).append('\n')

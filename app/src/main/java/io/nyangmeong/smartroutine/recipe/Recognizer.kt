@@ -16,7 +16,8 @@ data class ScreenView(
     val selected: List<String>,
     val items: List<Item>,
 ) {
-    data class Item(val text: String, val desc: String, val id: String, val cls: String, val clickable: Boolean, val top: Int) {
+    /** [inList]: 되풀이되는 목록(컬렉션) 안의 요소. 그 글자는 내용이라 화면 틀 특징으로 배우지 않는다 ([SigFeatures.frame]) */
+    data class Item(val text: String, val desc: String, val id: String, val cls: String, val clickable: Boolean, val top: Int, val inList: Boolean = false) {
         val label get() = text.ifBlank { desc }.trim()
     }
 
@@ -25,34 +26,51 @@ data class ScreenView(
     companion object {
         fun of(snap: ScreenSnapshot): ScreenView {
             val p = ScreenPrint.of(snap)
+            val inList = snap.inCollection()
             return ScreenView(
                 pkg = snap.foregroundPackage,
                 activity = snap.activity,
                 popup = snap.popup,
                 heading = p.heading,
                 selected = p.selected,
-                items = snap.meaningful().map { Item(it.text, it.desc, it.resourceId, it.className, it.clickable, it.bounds.top) },
+                items = snap.meaningful().map { Item(it.text, it.desc, it.resourceId, it.className, it.clickable, it.bounds.top, it.index in inList) },
             )
         }
     }
 }
 
-/** 화면 특징 뽑기. 버튼 이름·id는 그대로, 그 밖의 글자는 해시 */
+/**
+ * 화면 특징 뽑기. 버튼 이름·id는 그대로, 그 밖의 글자는 해시.
+ * [of]는 화면에 있는 특징 전부(점수 매기기·센 특징이 이번에 있었는지), [frame]은 그중 화면 **틀**만(새 특징으로 넣을 것, 화면 비교):
+ * 되풀이되는 목록 안의 글자(추천 목록, 셔플한 재생 목록, 검색 결과)는 매번 바뀌는 내용이라 뺀다. 목록 칸의 id는 남긴다(칸 모양은 틀)
+ */
 object SigFeatures {
     private const val MAX_LEN = 30
 
     /** 글자 특징 해시에 섞는 값. 화면 모델을 같은 앱의 레시피들이 함께 쓰므로 레시피와 상관없이 하나 */
     const val SALT = "screen"
 
-    fun of(v: ScreenView, salt: String): List<String> {
+    fun of(v: ScreenView, salt: String): List<String> = features(v, salt, frameOnly = false)
+
+    fun frame(v: ScreenView, salt: String): List<String> = features(v, salt, frameOnly = true)
+
+    /** 한 번 본 화면의 특징 둘 ([Sig.observe]에 같이 넘긴다) */
+    data class Seen(val all: Collection<String>, val frame: Collection<String>) {
+        companion object {
+            fun of(v: ScreenView, salt: String): Seen = Seen(SigFeatures.of(v, salt), SigFeatures.frame(v, salt))
+        }
+    }
+
+    private fun features(v: ScreenView, salt: String, frameOnly: Boolean): List<String> {
         val byTop = v.items.sortedBy { it.top }
         val ids = byTop.mapNotNull { e ->
             e.id.substringAfter(":id/").takeIf { e.id.isNotEmpty() && Selector.isStableId(e.id) && "obfuscated" !in it && usable(it) }?.let { "id:$it" }
         }
-        val named = listOfNotNull(v.heading) + v.selected + byTop.filter { it.clickable }.map { it.label }
+        val texts = if (frameOnly) byTop.filter { !it.inList } else byTop
+        val named = listOfNotNull(v.heading) + v.selected + texts.filter { it.clickable }.map { it.label }
         val t = named.filter(::usable).map { "t:$it" }
         val tSet = named.toSet()
-        val h = byTop.filter { !it.clickable }.map { it.label }.filter { usable(it) && it !in tSet }.map { "h:" + hash(salt, it) }
+        val h = texts.filter { !it.clickable }.map { it.label }.filter { usable(it) && it !in tSet }.map { "h:" + hash(salt, it) }
         return (ids + t + h).distinct().take(Sig.MAX)
     }
 

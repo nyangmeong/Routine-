@@ -99,13 +99,14 @@ data class Sig(val n: Int, val f: Map<String, Pair<Int, Int>>) {
 
     /**
      * 확실한 방문 한 번을 센다: 있던 특징은 [있었던+1, 센+1], 없던 특징은 [그대로, 센+1],
-     * 처음 보는 특징은 후보 [1, 1]로 넣는다(앱이 바뀌어도 새 특징이 필수가 되게). 버릴 것은 지우고 [MAX]개까지
+     * 처음 보는 특징은 후보 [1, 1]로 넣는다(앱이 바뀌어도 새 특징이 필수가 되게). 버릴 것은 지우고 [MAX]개까지.
+     * [add]: 새로 넣을 수 있는 특징(화면 틀, [SigFeatures.frame]). 이미 센 특징은 [present] 전부로 센다(예전에 넣은 내용 특징은 세다 보면 버려짐)
      */
-    fun observe(present: Collection<String>): Sig {
+    fun observe(present: Collection<String>, add: Collection<String> = present): Sig {
         val p = present.toSet()
         val next = LinkedHashMap<String, Pair<Int, Int>>()
         f.forEach { (k, v) -> next[k] = (if (k in p) v.first + 1 else v.first) to v.second + 1 }
-        for (k in present) if (k !in next && next.size < MAX) next[k] = 1 to 1
+        for (k in add) if (k !in next && next.size < MAX) next[k] = 1 to 1
         val kept = Sig(n + 1, next).let { s -> next.filterKeys { s.kind(it) != Kind.DROP } }
         return Sig(n + 1, LinkedHashMap(kept))
     }
@@ -362,15 +363,7 @@ object MachineJson {
             MState(
                 name = name,
                 path = path,
-                conds = StateConds(
-                    app = app,
-                    activity = s.optString("activity").ifBlank { null }?.let { a -> if (a.startsWith(".") && effApp != null) effApp + a else a },
-                    heading = s.optString("heading").ifBlank { null },
-                    selected = s.optJSONArray("selected")?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: emptyList(),
-                    popup = if (s.has("popup")) s.optBoolean("popup") else null,
-                    seen = selectorList(s.optJSONArray("seen"), "상태 '$path'.seen", errors),
-                    notSeen = selectorList(s.optJSONArray("notSeen"), "상태 '$path'.notSeen", errors),
-                ),
+                conds = parseConds(s, effApp, "상태 '$path'", errors).copy(app = app),
                 sig = s.optJSONObject("sig")?.let { parseSig(it, path, warns) },
                 final = final,
                 anytime = anytime,
@@ -380,6 +373,16 @@ object MachineJson {
                 extra = extras(s, STATE_KEYS),
             )
         }
+
+    /** 화면 조건(앱 빼고). [effApp]: `.`으로 시작하는 액티비티 앞에 붙일 앱. 화면 모델 파일([ScreenModel])도 이것으로 읽는다 */
+    fun parseConds(s: JSONObject, effApp: String?, where: String, errors: MutableList<String>): StateConds = StateConds(
+        activity = s.optString("activity").ifBlank { null }?.let { a -> if (a.startsWith(".") && effApp != null) effApp + a else a },
+        heading = s.optString("heading").ifBlank { null },
+        selected = s.optJSONArray("selected")?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: emptyList(),
+        popup = if (s.has("popup")) s.optBoolean("popup") else null,
+        seen = selectorList(s.optJSONArray("seen"), "$where.seen", errors),
+        notSeen = selectorList(s.optJSONArray("notSeen"), "$where.notSeen", errors),
+    )
 
     /** 틀린 sig는 통째로 버리고 경고만 (레시피는 실행). 화면 모델 파일([ScreenModel])도 이것으로 읽는다 */
     fun parseSig(o: JSONObject, path: String, warns: MutableList<String>): Sig? {
@@ -594,12 +597,7 @@ object MachineJson {
             val app = c.app ?: parentApp
             put(s.name, JSONObject().apply {
                 c.app?.let { put("app", it) }
-                c.activity?.let { a -> put("activity", if (app != null && a.startsWith("$app.")) a.removePrefix(app) else a) }
-                c.heading?.let { put("heading", it) }
-                if (c.selected.isNotEmpty()) put("selected", JSONArray(c.selected))
-                c.popup?.let { put("popup", it) }
-                if (c.seen.isNotEmpty()) put("seen", selectorsJson(c.seen))
-                if (c.notSeen.isNotEmpty()) put("notSeen", selectorsJson(c.notSeen))
+                putConds(this, c, app)
                 s.final?.let { put("final", it.key) }
                 if (s.anytime) put("anytime", true)
                 if (s.recentMs > 0) put("recentMs", s.recentMs)
@@ -609,6 +607,16 @@ object MachineJson {
                 if (s.children.isNotEmpty()) put("states", statesJson(s.children, app))
             })
         }
+    }
+
+    /** 화면 조건(앱 빼고)을 [o]에 쓴다. 액티비티는 [app]으로 시작하면 `.`부터 */
+    fun putConds(o: JSONObject, c: StateConds, app: String?) {
+        c.activity?.let { a -> o.put("activity", if (app != null && a.startsWith("$app.")) a.removePrefix(app) else a) }
+        c.heading?.let { o.put("heading", it) }
+        if (c.selected.isNotEmpty()) o.put("selected", JSONArray(c.selected))
+        c.popup?.let { o.put("popup", it) }
+        if (c.seen.isNotEmpty()) o.put("seen", selectorsJson(c.seen))
+        if (c.notSeen.isNotEmpty()) o.put("notSeen", selectorsJson(c.notSeen))
     }
 
     /** 글자 하나짜리 textAny는 글자로 줄인다 */

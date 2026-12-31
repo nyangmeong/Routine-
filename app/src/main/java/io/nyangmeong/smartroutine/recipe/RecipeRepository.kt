@@ -139,8 +139,7 @@ object RecipeRepository {
      * 실행이 배운 것을 쓴다 (백업 없음: 단계 구성이 아니라 기록이라서). 화면 특징은 화면 모델에, 나머지는 레시피 파일에
      */
     fun saveMachine(context: Context, file: File, m: Machine): Result<Unit> = runCatching {
-        ScreenStore.absorb(context, m, ScreenModel.Mode.UPDATE)
-        val text = MachineJson.write(ScreenModel.strip(m))
+        val text = MachineJson.write(ScreenStore.store(context, m, ScreenModel.Mode.UPDATE).recipe)
         MachineJson.parse(text, file.name) // 다시 읽히는지 확인하고 쓴다
         file.writeText(text)
         SrLog.i(TAG, "saveMachine: ${m.id} → ${file.name}")
@@ -161,14 +160,14 @@ object RecipeRepository {
     fun save(context: Context, id: String, json: String, backup: Boolean = true): File {
         val parsed = parse(json, "저장할 레시피 $id")
         require(parsed.id == id) { "레시피 id를 바꿀 수 없음 ($id → ${parsed.id})" }
-        // 화면 특징(sig)은 앱별 화면 모델로, 레시피 파일에는 경로만
-        ScreenStore.absorb(context, parsed, ScreenModel.Mode.UPDATE)
+        // 화면 조건·특징은 앱별 화면 모델로, 레시피 파일에는 상태 이름·끝 표시·전이만
+        val stored = ScreenStore.store(context, parsed, ScreenModel.Mode.UPDATE).recipe
         val dir = userRecipeDir(context) ?: throw IOException("외부 저장소를 쓸 수 없음")
         dir.mkdirs()
         val existing = source(context, id)?.userFile
         if (backup) existing?.let { backup(dir, id, it) }
         val file = existing ?: File(dir, "$id.json")
-        file.writeText(MachineJson.write(ScreenModel.strip(parsed)))
+        file.writeText(MachineJson.write(stored))
         setHidden(context, id, false)
         SrLog.i(TAG, "save: $id → ${file.absolutePath}")
         ShortcutPublisher.publish(context, loadAll(context).recipes)
@@ -296,11 +295,84 @@ object RecipeRepository {
     }
 
     /**
-     * 완전히 지운 레시피(목록·숨긴 내장·휴지통 어디에도 없음)의 흔적을 화면 모델에서 뺀다.
+     * 화면 조건이 아직 레시피 안에 있는 사용자 레시피(예전 파일, 앱 밖에서 넣은 파일)를 화면 모델로 옮기고,
+     * 내장 레시피의 화면을 화면 모델에 씨앗으로 넣는다(녹화가 같은 화면을 같은 이름으로 쓰게). 바뀐 파일만 쓴다(백업 후).
+     * 한 레시피가 실패하면 그것만 건너뛰고 로그, 끝에 모아서 예외
+     */
+    fun migrateScreens(context: Context) {
+        val failed = mutableListOf<String>()
+        val dir = userRecipeDir(context)
+        for (f in dir?.listFiles { f -> f.isFile && f.name.endsWith(".json") }.orEmpty().sortedBy { it.name }) {
+            try {
+                val text = f.readText()
+                val raw = parse(text, f.name)
+                if (raw.allStates.none { it.conds.copy(app = null) != StateConds() || it.sig != null }) continue
+                val next = MachineJson.write(ScreenStore.store(context, ScreenStore.attach(context, raw), ScreenModel.Mode.UPDATE).recipe)
+                if (next == text) continue
+                backup(dir!!, raw.id, f)
+                f.writeText(next)
+                SrLog.i(TAG, "화면 조건을 화면 모델로 옮김: ${f.name}")
+            } catch (e: RecipeFormatException) {
+                SrLog.w(TAG, "화면 모델로 옮기기 건너뜀(형식 오류): ${f.name} — ${e.message}")
+            } catch (e: Exception) {
+                SrLog.e(TAG, "화면 모델로 옮기기 실패: ${f.name}", e)
+                failed += "${f.name}: ${e.message}"
+            }
+        }
+        val names = runCatching { context.assets.list(ASSET_DIR) }.getOrNull().orEmpty().filter { it.endsWith(".json") }
+        for (name in names) {
+            try {
+                val m = parse(context.assets.open("$ASSET_DIR/$name").bufferedReader().use { it.readText() }, "assets/$name")
+                ScreenStore.store(context, ScreenStore.attach(context, m), ScreenModel.Mode.SEED)
+            } catch (e: Exception) {
+                SrLog.e(TAG, "내장 레시피 화면 씨앗 실패: $name", e)
+                failed += "assets/$name: ${e.message}"
+            }
+        }
+        if (failed.isNotEmpty()) throw IOException("화면 모델로 옮기지 못함: " + failed.joinToString("; "))
+        // 모든 레시피를 옮겼으니 예전 형식의 특징은 더 쓸 데가 없다
+        ScreenStore.dropLegacy(context)
+    }
+
+    /**
+     * 상태 이름 바꾸기. 화면 모델이 맡은 화면이면 화면 이름을 바꾸고, 그 화면을 쓰는 다른 사용자 레시피의 상태 이름도 바꾼다
+     * (같은 화면은 어느 레시피에서나 같은 이름). 내장 레시피는 앱에 든 파일이라 조건으로 다시 맞춘다.
+     * 다른 레시피에서도 바꾼 이름 목록을 돌려준다
+     */
+    fun renameState(context: Context, id: String, path: String, newName: String): List<String> {
+        val src = machine(context, id) ?: throw IOException("레시피 '$id'를 찾지 못함")
+        val m = src.machine
+        val s = m.state(path) ?: throw IOException("상태 '$path' 없음")
+        val next = MachineEdit.rename(m, path, newName).getOrThrow()
+        val newPath = s.parentPath?.let { "$it/${newName.trim()}" } ?: newName.trim()
+        val others = mutableListOf<String>()
+        val app = ScreenModel.appOf(m, s)
+        val model = app?.let { ScreenStore.load(context, it) }
+        if (app != null && ScreenModel.isShared(model, path)) {
+            val users = ScreenModel.usersOf(model!!, path) - id
+            ScreenStore.rename(context, app, path, newPath)
+            val dir = userRecipeDir(context)
+            for (f in dir?.listFiles { f -> f.isFile && f.name.endsWith(".json") }.orEmpty()) {
+                val raw = runCatching { parse(f.readText(), f.name) }.getOrNull() ?: continue
+                if (raw.id !in users || raw.state(path) == null) continue
+                val renamed = MachineEdit.rename(raw, path, newName).getOrElse { throw IOException("'${raw.name}'의 상태 이름을 바꾸지 못함: ${it.message}") }
+                backup(dir!!, raw.id, f)
+                f.writeText(MachineJson.write(renamed))
+                others += raw.name
+            }
+        }
+        save(context, id, MachineJson.write(next), backup = true)
+        SrLog.i(TAG, "상태 이름 바꿈: $id '$path' → '$newPath'" + if (others.isNotEmpty()) " (함께: $others)" else "")
+        return others
+    }
+
+    /**
+     * 완전히 지운 레시피(목록·숨긴 내장·휴지통 어디에도 없음)의 흔적을 화면 모델에서 빼고, 그 레시피의 그림 폴더(`img/<id>`)를 지운다.
      * 읽지 못한 레시피·백업이 있으면 그 id를 몰라 흔적을 잘못 지울 수 있으므로 건너뛴다.
      * 앱을 열 때와 휴지통에서 영구 삭제할 때 부른다. 실패는 예외(부른 쪽이 알림)
      */
     fun pruneScreens(context: Context) {
+        migrateScreens(context)
         val loaded = loadAll(context)
         if (loaded.errors.isNotEmpty()) {
             SrLog.w(TAG, "화면 모델 정리 건너뜀: 읽지 못한 레시피가 있음 (${loaded.errors.size}개)")
@@ -316,7 +388,13 @@ object RecipeRepository {
             }
             backupIds += id
         }
-        ScreenStore.forget(context, loaded.recipes.map { it.id }.toSet() + loaded.hidden + backupIds)
+        val keep = loaded.recipes.map { it.id }.toSet() + loaded.hidden + backupIds
+        ScreenStore.forget(context, keep)
+        val img = userRecipeDir(context)?.let { File(it, "img") }
+        for (d in img?.listFiles { f -> f.isDirectory && f.name !in keep }.orEmpty()) {
+            if (d.deleteRecursively()) SrLog.i(TAG, "지운 레시피의 그림 폴더를 지움: img/${d.name}")
+            else throw IOException("그림 폴더를 지우지 못함: ${d.absolutePath}")
+        }
     }
 
     /**

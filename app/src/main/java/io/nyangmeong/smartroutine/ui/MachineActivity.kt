@@ -70,6 +70,8 @@ import io.nyangmeong.smartroutine.recipe.Machine
 import io.nyangmeong.smartroutine.recipe.MachineEdit
 import io.nyangmeong.smartroutine.recipe.MachineJson
 import io.nyangmeong.smartroutine.recipe.RecipeRepository
+import io.nyangmeong.smartroutine.recipe.ScreenModel
+import io.nyangmeong.smartroutine.recipe.ScreenStore
 import io.nyangmeong.smartroutine.recipe.Selector
 import io.nyangmeong.smartroutine.recipe.Sig
 import io.nyangmeong.smartroutine.recipe.Transition
@@ -156,7 +158,8 @@ class MachineActivity : ComponentActivity() {
             backedUp = true
             savedOnce = true
             saveError = null
-            m = next
+            // 저장하며 화면 모델의 이름에 맞춰질 수 있으므로 파일에서 다시 읽는다
+            if (!load()) m = next
             SrLog.i(TAG, "저장: $id — $what")
             true
         } catch (e: Exception) {
@@ -587,11 +590,30 @@ class MachineActivity : ComponentActivity() {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedTextField(name, { name = it }, Modifier.weight(1f), label = { Text("이름") }, singleLine = true)
             OutlinedButton(enabled = name.trim() != s.name, onClick = {
-                MachineEdit.rename(mm, s.path, name).fold(
-                    onSuccess = { next -> if (apply(next, "상태 이름 '${s.path}' → '$name'")) onRenamed(s.parentPath?.let { "$it/${name.trim()}" } ?: name.trim()) },
-                    onFailure = { toast("이름을 바꿀 수 없음: ${it.message}") },
+                runCatching { RecipeRepository.renameState(this@MachineActivity, id, s.path, name) }.fold(
+                    onSuccess = { others ->
+                        backedUp = true
+                        savedOnce = true
+                        saveError = null
+                        load()
+                        if (others.isNotEmpty()) toast("같은 화면을 쓰는 레시피도 바꿨습니다: ${others.joinToString()}")
+                        onRenamed(s.parentPath?.let { "$it/${name.trim()}" } ?: name.trim())
+                    },
+                    onFailure = {
+                        SrLog.e(TAG, "이름 바꾸기 실패: $id '${s.path}'", it)
+                        toast("이름을 바꿀 수 없음: ${it.message}")
+                    },
                 )
             }) { Text("바꾸기") }
+        }
+        val sharedWith = remember(s.path, mm) {
+            ScreenModel.appOf(mm, s)?.let { app -> ScreenStore.load(this@MachineActivity, app) }
+                ?.takeIf { ScreenModel.isShared(it, s.path) }?.let { (ScreenModel.usersOf(it, s.path) - id) }
+        }
+        when {
+            sharedWith == null -> Hint("이 레시피만의 상태 (조건이 레시피 안에 있거나 아직 모르는 화면)")
+            sharedWith.isEmpty() -> Hint("앱 화면 모델의 화면. 조건·특징을 고치면 화면 모델에 저장됩니다")
+            else -> Hint("앱 화면 모델의 화면. 다른 레시피도 씁니다(${sharedWith.joinToString()}): 조건·특징·이름을 고치면 함께 바뀝니다")
         }
         HorizontalDivider()
         val sig = s.sig

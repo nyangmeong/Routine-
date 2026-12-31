@@ -342,9 +342,8 @@ class RecipeRecorder(private val service: RoutineAccessibilityService) {
             return
         }
         try {
-            // 화면 특징은 앱별 화면 모델에 (이미 배운 화면은 덮지 않음), 레시피 파일에는 경로만
-            ScreenStore.absorb(service, json, ScreenModel.Mode.SEED)
-            val text = MachineJson.write(ScreenModel.strip(json))
+            // 화면 조건·특징은 앱별 화면 모델에: 이미 있는 화면(조건이 같음)은 그 이름을 쓰고 덮지 않는다. 레시피 파일에는 상태 이름·전이만
+            val text = MachineJson.write(ScreenStore.store(service, json, ScreenModel.Mode.SEED).recipe)
             MachineJson.parse(text, "녹화 $id") // 저장 전에 다시 읽히는지 검증
             val warns = MachineJson.check(json)
             if (warns.isNotEmpty()) SrLog.w(TAG, "녹화 레시피 경고: $warns")
